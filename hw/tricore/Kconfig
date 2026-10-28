@@ -11,3 +11,37 @@ config TRIBOARD
 
 config TC27X_SOC
     bool
+
+config KIT_TC397_TFT
+    bool
+    default y
+    depends on TRICORE
+    select TC39X_SOC
+    select LED
+    select TC397_TFT
+    select ADS7843
+    select SSI_SD
+    select MCP79411
+    select TLF35584
+    select TRICORE_VIRT
+
+config TC39X_SOC
+    bool
+    select TRICORE_ASCLIN
+    select TRICORE_IRBUS
+    select TRICORE_SCU
+    select TRICORE_STM
+    select TRICORE_SFR
+    select TRICORE_PORT
+    select TRICORE_QSPI
+    select TC397_GETH
+    select TRICORE_I2C
+
+config TRICORE_SCU
+    bool
+
+config TRICORE_VIRT
+    bool
+
+config TRICORE_SFR
+    bool

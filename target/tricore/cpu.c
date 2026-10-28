@@ -20,6 +20,9 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "cpu.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
+#include "exec/cpu-interrupt.h"
 #include "exec/translation-block.h"
 #include "qemu/error-report.h"
 #include "tcg/debug-assert.h"
@@ -103,18 +106,25 @@ static void tricore_cpu_reset_hold(Object *obj, ResetType type)
 {
     CPUState *cs = CPU(obj);
     TriCoreCPUClass *tcc = TRICORE_CPU_GET_CLASS(obj);
+    TriCoreCPU *cpu = TRICORE_CPU(obj);
+    CPUTriCoreState *env = &cpu->env;
 
     if (tcc->parent_phases.hold) {
         tcc->parent_phases.hold(obj, type);
     }
 
-    cpu_state_reset(cpu_env(cs));
+    memset(env, 0, offsetof(CPUTriCoreState, features));
+    cpu_state_reset(env);
+    env->CORE_ID = cpu->core_id;
+    if (cs->start_powered_off) {
+        env->SYSCON |= 1u << 24;
+    }
 }
 
 static bool tricore_cpu_has_work(CPUState *cs)
 {
-    /* Interrupts are not implemented */
-    return true;
+    return !(cpu_env(cs)->SYSCON & (1u << 24)) &&
+           cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_NMI);
 }
 
 static int tricore_cpu_mmu_index(CPUState *cs, bool ifetch)
@@ -157,6 +167,45 @@ static void tricore_cpu_realizefn(DeviceState *dev, Error **errp)
     tcc->parent_realize(dev, errp);
 }
 
+static void tricore_cpu_set_irq(void *opaque, int irq, int level)
+{
+    TriCoreCPU *cpu = TRICORE_CPU(opaque);
+    CPUTriCoreState *env = &cpu->env;
+    CPUState *cs = CPU(cpu);
+
+    /* This input carries the arbitrated 8-bit priority; zero means idle.
+     * The CPU does not need to know which controller supplied it.
+     */
+    assert(level >= 0 && level <= UINT8_MAX);
+    env->ICR = FIELD_DP32(env->ICR, ICR, PIPN, level);
+    if (level) {
+        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+    } else {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+    }
+}
+
+static void tricore_cpu_set_nmi(void *opaque, int irq, int level)
+{
+    TriCoreCPU *cpu = TRICORE_CPU(opaque);
+    CPUState *cs = CPU(cpu);
+
+    if (level) {
+        cpu_interrupt(cs, CPU_INTERRUPT_NMI);
+    } else {
+        cpu_reset_interrupt(cs, CPU_INTERRUPT_NMI);
+    }
+}
+
+static void tricore_cpu_initfn(Object *obj)
+{
+    TriCoreCPU *cpu = TRICORE_CPU(obj);
+
+    qdev_init_gpio_in_named(DEVICE(cpu), tricore_cpu_set_irq, "tricore.irq", 1);
+    qdev_init_gpio_in_named(DEVICE(cpu), tricore_cpu_set_nmi, "tricore.nmi", 1);
+    qdev_init_gpio_out_named(DEVICE(cpu), &cpu->irq_ack, "irq-ack", 1);
+}
+
 static ObjectClass *tricore_cpu_class_by_name(const char *cpu_model)
 {
     ObjectClass *oc;
@@ -197,11 +246,6 @@ static void tc37x_initfn(Object *obj)
     set_feature(&cpu->env, TRICORE_FEATURE_162);
 }
 
-static bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
-{
-    /* Interrupts are not implemented */
-    return false;
-}
 
 #include "hw/core/sysemu-cpu-ops.h"
 
@@ -226,6 +270,10 @@ static const TCGCPUOps tricore_tcg_ops = {
     .cpu_exec_reset = cpu_reset,
 };
 
+static const Property tricore_properties[] = {
+    DEFINE_PROP_UINT32("core-id", TriCoreCPU, core_id, 0),
+};
+
 static void tricore_cpu_class_init(ObjectClass *c, const void *data)
 {
     TriCoreCPUClass *mcc = TRICORE_CPU_CLASS(c);
@@ -238,6 +286,7 @@ static void tricore_cpu_class_init(ObjectClass *c, const void *data)
 
     resettable_class_set_parent_phases(rc, NULL, tricore_cpu_reset_hold, NULL,
                                        &mcc->parent_phases);
+    device_class_set_props(dc, tricore_properties);
     cc->class_by_name = tricore_cpu_class_by_name;
 
     cc->gdb_read_register = tricore_cpu_gdb_read_register;
@@ -264,6 +313,7 @@ static const TypeInfo tricore_cpu_type_infos[] = {
     {
         .name = TYPE_TRICORE_CPU,
         .parent = TYPE_CPU,
+        .instance_init = tricore_cpu_initfn,
         .instance_size = sizeof(TriCoreCPU),
         .instance_align = __alignof(TriCoreCPU),
         .abstract = true,

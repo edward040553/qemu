@@ -2450,7 +2450,7 @@ static bool cdc_zero(uint32_t *psw)
     return count == 0;
 }
 
-static void save_context_upper(CPUTriCoreState *env, uint32_t ea)
+void tricore_save_context_upper(CPUTriCoreState *env, uint32_t ea)
 {
     cpu_stl_le_data(env, ea, env->PCXI);
     cpu_stl_le_data(env, ea + 4, psw_read(env));
@@ -2571,7 +2571,7 @@ void HELPER(call)(CPUTriCoreState *env, uint32_t next_pc)
     /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
                            A[12], A[13], A[14], A[15], D[12], D[13], D[14],
                            D[15]}; */
-    save_context_upper(env, ea);
+    tricore_save_context_upper(env, ea);
 
     /* PCXI.PCPN = ICR.CCPN; */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
@@ -2776,7 +2776,7 @@ void HELPER(stlcx)(CPUTriCoreState *env, uint32_t ea)
 
 void HELPER(stucx)(CPUTriCoreState *env, uint32_t ea)
 {
-    save_context_upper(env, ea);
+    tricore_save_context_upper(env, ea);
 }
 
 void HELPER(svlcx)(CPUTriCoreState *env)
@@ -2842,7 +2842,7 @@ void HELPER(svucx)(CPUTriCoreState *env)
     /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
                            A[12], A[13], A[14], A[15], D[12], D[13], D[14],
                            D[15]}; */
-    save_context_upper(env, ea);
+    tricore_save_context_upper(env, ea);
 
     /* PCXI.PCPN = ICR.CCPN; */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
@@ -2905,4 +2905,20 @@ void HELPER(psw_write)(CPUTriCoreState *env, uint32_t arg)
 uint32_t HELPER(psw_read)(CPUTriCoreState *env)
 {
     return psw_read(env);
+}
+
+void HELPER(wait)(CPUTriCoreState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (cpu_has_work(cs)) {
+        /* Don't bother to go into our "low power state" if
+         * we would just wake up immediately.
+         */
+        return;
+    }
+
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    cpu_loop_exit(cs);
 }

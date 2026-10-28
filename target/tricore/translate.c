@@ -7987,6 +7987,15 @@ static void decode_sys_interrupts(DisasContext *ctx)
     case OPC2_32_SYS_FRET:
         gen_fret(ctx);
         break;
+    case OPC2_32_SYS_WAIT:
+        if (has_feature(ctx, TRICORE_FEATURE_161)) {
+            gen_save_pc(ctx->pc_succ_insn);
+            gen_helper_wait(tcg_env);
+            ctx->base.is_jmp = DISAS_EXIT;
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
     case OPC2_32_SYS_RFE:
         gen_helper_rfe(tcg_env);
         ctx->base.is_jmp = DISAS_EXIT;

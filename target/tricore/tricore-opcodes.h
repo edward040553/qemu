@@ -1483,6 +1483,7 @@ enum {
     OPC2_32_SYS_TRAPSV                           = 0x15,
     OPC2_32_SYS_TRAPV                            = 0x14,
     OPC2_32_SYS_RESTORE                          = 0x0e,
+    OPC2_32_SYS_WAIT = 0x16, /* TC1.6.1 and later */
     OPC2_32_SYS_FRET                             = 0x03,
 };
 

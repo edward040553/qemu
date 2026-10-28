@@ -71,3 +71,5 @@ if have_hmp
 endif
 
 subdir('can')
+
+system_ss.add(when: 'CONFIG_TC397_GETH', if_true: files('tc397_geth.c'))

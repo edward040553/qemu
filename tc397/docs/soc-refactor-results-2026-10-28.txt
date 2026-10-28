@@ -1,0 +1,56 @@
+Board and SoC regression
+PASS: standalone TC397 SoC, six CPUs/local memories/timers, priority input and IRQ acknowledgement/reset
+PASS: TFT board owns external devices/pullups; all chip devices belong to SoC; CPU has no IR object link
+PASS: aliases, GPIO/input/LED/reset, STM clock/IRQ, ELF reset entry
+PASS: TriCore ELF executed CPU0 RAM/GPIO/STM/ASCLIN self-test
+PASS: invalid ELF rejected
+PASS: all six QSPI banks, ordering/widths, FIFO bounds, sticky flags and IRQ
+PASS: TFT CPLD single/burst/read protocol, RGB pixels, backlight and SW reset
+PASS: ADS7843 X/Y, 8/12-bit conversion, P20.9 PENIRQ and CS isolation
+PASS: actual TriCore CPU painted 320x240 TFT through QSPI/CPLD
+tc397/build/tft-demo.ppm
+PASS: localhost VNC handshake, geometry and live framebuffer pixels
+PASS: six interrupt providers, priority arbitration, SRC subword/status semantics, read-only CORE_ID
+PASS: six TCG cores, local DSPR/PSPR isolation, STM0..5, shared LMU, per-core IRQ/RFE, reset
+PASS: explicit TC397 board, default PHY/user network and disconnected/PHY overrides
+PASS: GETH timestamp clock advances, rolls over, updates, gates and resets
+PASS: GETH MDIO/RTL8211F/link, 4-channel TX, fragmented RX, ring wrap/tail/OWN, FCS, IRQ/W1C, starvation/resume, DMA fault/reset
+PASS: real TriCore firmware performs GETH DMA TX/RX with independent host socket peer
+PASS: GETH exchanges ARP with the real libslirp user/NAT backend
+PASS: empty SD socket returns high MISO and card-detect
+PASS: SD CMD0/8/55/41/16/17/24, data CRC, CS abort, image persistence and eject/card-detect
+PASS: SD CMD0/8/55/41/16/17/24, data CRC, CS abort, image persistence and eject/card-detect
+PASS: RTC alarm drives board PMIC wake and restores CPU supply from standby
+PASS: I2C FIFO/repeated-start/NACK/underflow/reset; RTC leap/12h/alarm/power backup; SRAM/EEPROM/page/protection/EUI persistence
+PASS: I2C FIFO/repeated-start/NACK/underflow/reset; RTC leap/12h/alarm/power backup; SRAM/EEPROM/page/protection/EUI persistence
+PASS: I2C FIFO/repeated-start/NACK/underflow/reset; RTC leap/12h/alarm/power backup; SRAM/EEPROM/page/protection/EUI persistence
+PASS: TLF SPI parity/echo/protection/staged config/W1C; NORMAL/standby/timer/button wake; reset hold
+PASS: R127/MPS masks watchdog reset while retaining supervision and fault flags
+PASS: real virtual-time external watchdog closed/open windows and error counter
+PASS: functional watchdog four-byte challenge/response, invalid response and heartbeat expiry
+PASS: third long-window failure enters FAILSAFE when R127 is absent
+PASS: CPU0 real firmware SPI protected power setup, I2C repeated-start SRAM read, SD init and 512-byte block read
+
+Upstream TriCore regression
+PASS: test_abs
+PASS: test_bmerge
+PASS: test_boot_to_main
+PASS: test_clz
+PASS: test_context_save_areas
+PASS: test_crcn
+PASS: test_dextr
+PASS: test_dvstep
+PASS: test_fadd
+PASS: test_fmul
+PASS: test_ftohp
+PASS: test_ftoi
+PASS: test_ftou
+PASS: test_hptof
+PASS: test_imask
+PASS: test_insert
+PASS: test_ld_bu
+PASS: test_ld_h
+PASS: test_madd
+PASS: test_msub
+PASS: test_muls
+PASS: all 21 unchanged upstream TriCore instruction and CSA tests

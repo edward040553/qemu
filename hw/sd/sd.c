@@ -799,28 +799,34 @@ static void sd_response_r1_make(SDState *sd, uint8_t *response)
         response[0] |= FIELD_EX32(sd->card_status, CSR, ADDRESS_ERROR) << 5;
         response[0] |= FIELD_EX32(sd->card_status, CSR, BLOCK_LEN_ERROR) << 6;
         response[0] |= 0 << 7;
+        /* SPI status is clear-on-read, including illegal-command/CRC.
+         * Retain the errors only reported by the second byte of R2.
+         */
+        sd->card_status &= ~(ERASE_RESET | ILLEGAL_COMMAND | COM_CRC_ERROR |
+                             ERASE_SEQ_ERROR | ADDRESS_ERROR | BLOCK_LEN_ERROR);
     } else {
         stl_be_p(response, sd->card_status);
+        sd->card_status &= ~CARD_STATUS_C;
     }
-
-    /* Clear the "clear on read" status bits */
-    sd->card_status &= ~CARD_STATUS_C;
 }
 
 static void spi_response_r2_make(SDState *sd, uint8_t *resp)
 {
+    uint32_t status = sd->card_status;
+
     /* Prepend R1 */
     sd_response_r1_make(sd, resp);
 
-    resp[1]  = FIELD_EX32(sd->card_status, CSR, CARD_IS_LOCKED) << 0;
-    resp[1] |= (FIELD_EX32(sd->card_status, CSR, LOCK_UNLOCK_FAILED)
-                || FIELD_EX32(sd->card_status, CSR, WP_ERASE_SKIP)) << 1;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, ERROR) << 2;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, CC_ERROR) << 3;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, CARD_ECC_FAILED) << 4;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, WP_VIOLATION) << 5;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, ERASE_PARAM) << 6;
-    resp[1] |= FIELD_EX32(sd->card_status, CSR, OUT_OF_RANGE) << 7;
+    resp[1]  = FIELD_EX32(status, CSR, CARD_IS_LOCKED) << 0;
+    resp[1] |= (FIELD_EX32(status, CSR, LOCK_UNLOCK_FAILED)
+                || FIELD_EX32(status, CSR, WP_ERASE_SKIP)) << 1;
+    resp[1] |= FIELD_EX32(status, CSR, ERROR) << 2;
+    resp[1] |= FIELD_EX32(status, CSR, CC_ERROR) << 3;
+    resp[1] |= FIELD_EX32(status, CSR, CARD_ECC_FAILED) << 4;
+    resp[1] |= FIELD_EX32(status, CSR, WP_VIOLATION) << 5;
+    resp[1] |= FIELD_EX32(status, CSR, ERASE_PARAM) << 6;
+    resp[1] |= FIELD_EX32(status, CSR, OUT_OF_RANGE) << 7;
+    sd->card_status &= ~CARD_STATUS_C;
 }
 
 static void sd_response_r3_make(SDState *sd, uint8_t *response)
@@ -2297,7 +2303,8 @@ static sd_rsp_type_t sd_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
     }
 
     if (sd_is_spi(sd)) {
-        sd->state = sd_ready_state;
+        /* SPI has no RCA/select sequence: data commands follow ACMD41. */
+        sd->state = sd_transfer_state;
         return sd_r1;
     } else {
         if (FIELD_EX32(sd->ocr & req.arg, OCR, VDD_VOLTAGE_WINDOW)) {
@@ -2592,6 +2599,9 @@ send_response:
         sd->data_offset = 0;
         /* fall-through */
     case sd_illegal:
+        if (sd_is_spi(sd)) {
+            sd_response_r1_make(sd, response);
+        }
         break;
     default:
         g_assert_not_reached();

@@ -70,6 +70,8 @@ struct ArchCPU {
     CPUState parent_obj;
 
     CPUTriCoreState env;
+    uint32_t core_id;
+    qemu_irq irq_ack;
 };
 
 struct TriCoreCPUClass {
@@ -264,5 +266,10 @@ void tricore_translate_code(CPUState *cs, TranslationBlock *tb,
 bool tricore_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                           MMUAccessType access_type, int mmu_idx,
                           bool probe, uintptr_t retaddr);
+
+
+#define CPU_INTERRUPT_NMI CPU_INTERRUPT_TGT_EXT_0
+void tricore_save_context_upper(CPUTriCoreState *env, uint32_t ea);
+bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 
 #endif /* TRICORE_CPU_H */

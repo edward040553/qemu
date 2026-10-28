@@ -1,0 +1,22 @@
+PASS: test_abs
+PASS: test_bmerge
+PASS: test_boot_to_main
+PASS: test_clz
+PASS: test_context_save_areas
+PASS: test_crcn
+PASS: test_dextr
+PASS: test_dvstep
+PASS: test_fadd
+PASS: test_fmul
+PASS: test_ftohp
+PASS: test_ftoi
+PASS: test_ftou
+PASS: test_hptof
+PASS: test_imask
+PASS: test_insert
+PASS: test_ld_bu
+PASS: test_ld_h
+PASS: test_madd
+PASS: test_msub
+PASS: test_muls
+PASS: all 21 unchanged upstream TriCore instruction and CSA tests

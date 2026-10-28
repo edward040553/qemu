@@ -17,6 +17,8 @@
 
 #include "qemu/osdep.h"
 #include "hw/ssi/ssi.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
 #include "migration/vmstate.h"
 #include "hw/sd/sd.h"
 #include "qemu/bswap.h"
@@ -62,8 +64,12 @@ struct ssi_sd_state {
     int32_t response_pos;
     int32_t stopping;
     SDBus sdbus;
+    qemu_irq card_detect;
+    bool bit_serial, bit_prefetched;
+    uint8_t bit_in, bit_out, bit_count;
 };
 
+#define TYPE_SSI_SD_BUS "ssi-sd-bus"
 #define TYPE_SSI_SD "ssi-sd"
 OBJECT_DECLARE_SIMPLE_TYPE(ssi_sd_state, SSI_SD)
 
@@ -252,11 +258,57 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
     return SSI_DUMMY;
 }
 
+/* Bit-clock front end for board controllers with arbitrary frame widths.
+ * Output-only phases can be prefetched at the beginning of a byte; command
+ * and write input is committed after its eighth bit. This preserves full
+ * duplex timing without delaying each response by a byte.
+ */
+static uint32_t ssi_sd_transfer_bits(SSIPeripheral *dev, uint32_t val)
+{
+    ssi_sd_state *s = SSI_SD(dev);
+    unsigned out;
+    if (!s->bit_serial) {
+        return ssi_sd_transfer(dev, val);
+    }
+    if (!s->bit_count) {
+        s->bit_prefetched = s->mode >= SSI_SD_PREP_RESP &&
+                            s->mode <= SSI_SD_DATA_CRC16;
+        s->bit_out = s->bit_prefetched ? ssi_sd_transfer(dev, 0xff) : 0xff;
+    }
+    out = (s->bit_out >> (7 - s->bit_count)) & 1;
+    s->bit_in = (s->bit_in << 1) | (val & 1);
+    if (++s->bit_count == 8) {
+        if (!s->bit_prefetched) {
+            ssi_sd_transfer(dev, s->bit_in);
+        } else if (s->bit_in == 0x4c && s->mode >= SSI_SD_PREP_DATA &&
+                   s->mode <= SSI_SD_DATA_CRC16) {
+            s->mode = SSI_SD_CMD;
+            s->stopping = 1;
+            ssi_sd_transfer(dev, s->bit_in);
+        }
+        s->bit_count = s->bit_in = 0;
+    }
+    return out;
+}
+
+static int ssi_sd_set_cs(SSIPeripheral *dev, bool level)
+{
+    ssi_sd_state *s = SSI_SD(dev);
+    if (s->bit_serial && level) {
+        s->bit_count = s->bit_in = 0;
+        if (s->mode == SSI_SD_CMDARG) {
+            s->mode = SSI_SD_CMD;
+            s->arglen = 0;
+        }
+    }
+    return 0;
+}
+
 static int ssi_sd_post_load(void *opaque, int version_id)
 {
     ssi_sd_state *s = (ssi_sd_state *)opaque;
 
-    if (s->mode > SSI_SD_SKIP_CRC16) {
+    if (s->bit_count > 7 || s->mode > SSI_SD_SKIP_CRC16) {
         return -EINVAL;
     }
     if (s->mode == SSI_SD_CMDARG &&
@@ -274,10 +326,14 @@ static int ssi_sd_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ssi_sd = {
     .name = "ssi_sd",
-    .version_id = 7,
+    .version_id = 8,
     .minimum_version_id = 7,
     .post_load = ssi_sd_post_load,
     .fields = (const VMStateField []) {
+        VMSTATE_BOOL_V(bit_prefetched, ssi_sd_state, 8),
+        VMSTATE_UINT8_V(bit_in, ssi_sd_state, 8),
+        VMSTATE_UINT8_V(bit_out, ssi_sd_state, 8),
+        VMSTATE_UINT8_V(bit_count, ssi_sd_state, 8),
         VMSTATE_UINT32(mode, ssi_sd_state),
         VMSTATE_INT32(cmd, ssi_sd_state),
         VMSTATE_UINT8_ARRAY(cmdarg, ssi_sd_state, 4),
@@ -293,17 +349,30 @@ static const VMStateDescription vmstate_ssi_sd = {
     }
 };
 
+static void ssi_sd_inserted(DeviceState *dev, bool inserted)
+{
+    qemu_set_irq(SSI_SD(dev)->card_detect, !inserted);
+}
+
+static void ssi_sd_bus_class_init(ObjectClass *klass, const void *data)
+{
+    SD_BUS_CLASS(klass)->set_inserted = ssi_sd_inserted;
+}
+
 static void ssi_sd_realize(SSIPeripheral *d, Error **errp)
 {
     ssi_sd_state *s = SSI_SD(d);
 
-    qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(d), "sd-bus");
+    qdev_init_gpio_out_named(DEVICE(d), &s->card_detect, "card-detect", 1);
+    qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SSI_SD_BUS, DEVICE(d), "sd-bus");
 }
 
 static void ssi_sd_reset(DeviceState *dev)
 {
     ssi_sd_state *s = SSI_SD(dev);
 
+    s->bit_count = s->bit_in = s->bit_out = 0;
+    s->bit_prefetched = false;
     s->mode = SSI_SD_CMD;
     s->cmd = 0;
     memset(s->cmdarg, 0, sizeof(s->cmdarg));
@@ -316,13 +385,19 @@ static void ssi_sd_reset(DeviceState *dev)
     s->stopping = 0;
 }
 
+static const Property ssi_sd_properties[] = {
+    DEFINE_PROP_BOOL("bit-serial", ssi_sd_state, bit_serial, false),
+};
+
 static void ssi_sd_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
 
     k->realize = ssi_sd_realize;
-    k->transfer = ssi_sd_transfer;
+    k->transfer = ssi_sd_transfer_bits;
+    k->set_cs = ssi_sd_set_cs;
+    device_class_set_props(dc, ssi_sd_properties);
     k->cs_polarity = SSI_CS_LOW;
     dc->vmsd = &vmstate_ssi_sd;
     device_class_set_legacy_reset(dc, ssi_sd_reset);
@@ -331,6 +406,11 @@ static void ssi_sd_class_init(ObjectClass *klass, const void *data)
 }
 
 static const TypeInfo ssi_sd_types[] = {
+    {
+        .name = TYPE_SSI_SD_BUS,
+        .parent = TYPE_SD_BUS,
+        .class_init = ssi_sd_bus_class_init,
+    },
     {
         .name           = TYPE_SSI_SD,
         .parent         = TYPE_SSI_PERIPHERAL,
