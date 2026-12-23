@@ -174,3 +174,9 @@ config XEN_EMU
     bool
     default y
     depends on KVM && I386
+
+config QUARK_KIT
+    bool
+    default y
+    depends on TCG && I386
+    select SERIAL_MM

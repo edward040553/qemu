@@ -695,10 +695,16 @@ static void xlnx_zynqmp_realize(DeviceState *dev, Error **errp)
     }
 
     for (i = 0; i < XLNX_ZYNQMP_NUM_GEMS; i++) {
-        qemu_configure_nic_device(DEVICE(&s->gem[i]), true, NULL);
+        if (!s->ps_board || i == 3) {
+            qemu_configure_nic_device(DEVICE(&s->gem[i]), true, NULL);
+        }
+        if (s->ps_board) {
+            qdev_prop_set_bit(DEVICE(&s->gem[i]), "phy-connected", i == 3);
+            qdev_prop_set_uint8(DEVICE(&s->gem[i]), "phy-model", i == 3);
+        }
         object_property_set_int(OBJECT(&s->gem[i]), "revision", GEM_REVISION,
                                 &error_abort);
-        object_property_set_int(OBJECT(&s->gem[i]), "phy-addr", 23,
+        object_property_set_int(OBJECT(&s->gem[i]), "phy-addr", s->ps_board ? 12 : 23,
                                 &error_abort);
         object_property_set_int(OBJECT(&s->gem[i]), "num-priority-queues", 2,
                                 &error_abort);

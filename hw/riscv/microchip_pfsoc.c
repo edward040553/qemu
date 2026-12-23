@@ -54,6 +54,8 @@
 #include "hw/intc/sifive_plic.h"
 #include "system/device_tree.h"
 #include "system/system.h"
+#include "system/address-spaces.h"
+#include "mpfs_pins.inc"
 
 /*
  * The BIOS image used by this machine is called Hart Software Services (HSS).
@@ -194,6 +196,8 @@ static void microchip_pfsoc_soc_realize(DeviceState *dev, Error **errp)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
     MicrochipIcicleKitState *iks = MICROCHIP_ICICLE_KIT_MACHINE(ms);
+    bool fire = !strcmp(MACHINE_GET_CLASS(ms)->name, "beaglev-fire");
+    bool ref = fire || !strcmp(MACHINE_GET_CLASS(ms)->name, "mpfs-icicle-ref");
     MicrochipPFSoCState *s = MICROCHIP_PFSOC(dev);
     const MemMapEntry *memmap = microchip_pfsoc_memmap;
     MemoryRegion *system_memory = get_system_memory();
@@ -415,11 +419,17 @@ static void microchip_pfsoc_soc_realize(DeviceState *dev, Error **errp)
 
     /* GEMs */
     qemu_configure_nic_device(DEVICE(&s->gem0), true, NULL);
-    qemu_configure_nic_device(DEVICE(&s->gem1), true, NULL);
+    if (!fire) {
+        qemu_configure_nic_device(DEVICE(&s->gem1), true, NULL);
+    }
+    if (ref) {
+        qdev_prop_set_uint8(DEVICE(&s->gem0), "phy-model", fire ? 4 : 3);
+        qdev_prop_set_uint8(DEVICE(&s->gem1), "phy-model", 3);
+    }
 
     object_property_set_int(OBJECT(&s->gem0), "revision", GEM_REVISION, errp);
-    object_property_set_int(OBJECT(&s->gem0), "phy-addr", 8, errp);
-    object_property_set_bool(OBJECT(&s->gem0), "phy-connected", false, errp);
+    object_property_set_int(OBJECT(&s->gem0), "phy-addr", fire ? 0 : 8, errp);
+    object_property_set_bool(OBJECT(&s->gem0), "phy-connected", fire, errp);
     object_property_set_bool(OBJECT(&s->gem0), "pcs-enabled", true, errp);
 
     sysbus_realize(SYS_BUS_DEVICE(&s->gem0), errp);
@@ -430,8 +440,12 @@ static void microchip_pfsoc_soc_realize(DeviceState *dev, Error **errp)
 
     object_property_set_int(OBJECT(&s->gem1), "revision", GEM_REVISION, errp);
     object_property_set_int(OBJECT(&s->gem1), "phy-addr", 9, errp);
-    object_property_set_link(OBJECT(&s->gem1), "phy-consumer",
-                             OBJECT(&s->gem0), errp);
+    if (fire) {
+        qdev_prop_set_bit(DEVICE(&s->gem1), "phy-connected", false);
+    } else {
+        object_property_set_link(OBJECT(&s->gem1), "phy-consumer",
+                                 OBJECT(&s->gem0), errp);
+    }
     object_property_set_bool(OBJECT(&s->gem1), "pcs-enabled", true, errp);
     sysbus_realize(SYS_BUS_DEVICE(&s->gem1), errp);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->gem1), 0,
@@ -439,16 +453,20 @@ static void microchip_pfsoc_soc_realize(DeviceState *dev, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->gem1), 0,
         qdev_get_gpio_in(DEVICE(s->plic), MICROCHIP_PFSOC_GEM1_IRQ));
 
-    /* GPIOs */
-    create_unimplemented_device("microchip.pfsoc.gpio0",
-        memmap[MICROCHIP_PFSOC_GPIO0].base,
-        memmap[MICROCHIP_PFSOC_GPIO0].size);
-    create_unimplemented_device("microchip.pfsoc.gpio1",
-        memmap[MICROCHIP_PFSOC_GPIO1].base,
-        memmap[MICROCHIP_PFSOC_GPIO1].size);
-    create_unimplemented_device("microchip.pfsoc.gpio2",
-        memmap[MICROCHIP_PFSOC_GPIO2].base,
-        memmap[MICROCHIP_PFSOC_GPIO2].size);
+    if (ref) {
+        mpfs_pins_init(OBJECT(ms), fire);
+    } else {
+        /* GPIOs */
+        create_unimplemented_device("microchip.pfsoc.gpio0",
+            memmap[MICROCHIP_PFSOC_GPIO0].base,
+            memmap[MICROCHIP_PFSOC_GPIO0].size);
+        create_unimplemented_device("microchip.pfsoc.gpio1",
+            memmap[MICROCHIP_PFSOC_GPIO1].base,
+            memmap[MICROCHIP_PFSOC_GPIO1].size);
+        create_unimplemented_device("microchip.pfsoc.gpio2",
+            memmap[MICROCHIP_PFSOC_GPIO2].base,
+            memmap[MICROCHIP_PFSOC_GPIO2].size);
+    }
 
     /* eNVM */
     memory_region_init_rom(envm_data, OBJECT(dev), "microchip.pfsoc.envm.data",
@@ -761,7 +779,23 @@ static const TypeInfo microchip_icicle_kit_machine_typeinfo = {
 
 static void microchip_icicle_kit_machine_init_register_types(void)
 {
+    static const TypeInfo variants[] = {
+        {
+            .name = MACHINE_TYPE_NAME("beaglev-fire"),
+            .parent = TYPE_MICROCHIP_ICICLE_KIT_MACHINE,
+            .class_init = mpfs_ref_class,
+            .class_data = "BeagleV-Fire MPFS025T (GPIOS wiring)",
+        }, {
+            .name = MACHINE_TYPE_NAME("mpfs-icicle-ref"),
+            .parent = TYPE_MICROCHIP_ICICLE_KIT_MACHINE,
+            .class_init = mpfs_ref_class,
+            .class_data = "PolarFire Icicle Kit reference GPIO and dual GEM",
+        },
+    };
     type_register_static(&microchip_icicle_kit_machine_typeinfo);
+    for (int i = 0; i < ARRAY_SIZE(variants); i++) {
+        type_register_static(&variants[i]);
+    }
 }
 
 type_init(microchip_icicle_kit_machine_init_register_types)

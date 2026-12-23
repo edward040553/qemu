@@ -73,3 +73,5 @@ endif
 subdir('can')
 
 system_ss.add(when: 'CONFIG_TC397_GETH', if_true: files('tc397_geth.c'))
+
+system_ss.add(when: 'CONFIG_KIT_DWMAC', if_true: files('kit_dwmac.c'))

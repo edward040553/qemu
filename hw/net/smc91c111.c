@@ -641,7 +641,7 @@ static uint32_t smc91c111_readb(void *opaque, hwaddr offset)
         case 2: /* EPH Status */
             return 0;
         case 3:
-            return 0x40;
+            return qemu_get_queue(s->nic)->link_down ? 0 : 0x40;
         case 4: /* RCR */
             return s->rcr & 0xff;
         case 5:

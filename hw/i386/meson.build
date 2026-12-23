@@ -1,4 +1,5 @@
 i386_ss = ss.source_set()
+i386_ss.add(when: 'CONFIG_QUARK_KIT', if_true: files('quark-kit.c'))
 i386_ss.add(files(
   'fw_cfg.c',
   'e820_memory_layout.c',

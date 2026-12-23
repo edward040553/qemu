@@ -106,7 +106,8 @@ static uint32_t *gen_store_u32(uint32_t *code, hwaddr addr, uint32_t val)
  * initialization, it allows to use the same reset address for all the
  * cpus.
  */
-static void write_bootloader(void *ptr, hwaddr kernel_addr)
+static void write_bootloader(void *ptr, hwaddr kernel_addr,
+                             hwaddr console)
 {
     uint32_t *p = ptr;
     uint32_t *sec_cpu_branch_p = NULL;
@@ -123,7 +124,7 @@ static void write_bootloader(void *ptr, hwaddr kernel_addr)
 
     /* Initialize the UARTs                                        */
     /* *UART_CONTROL = UART_RECEIVE_ENABLE | UART_TRANSMIT_ENABLE; */
-    p = gen_store_u32(p, 0x80000108, 3);
+    p = gen_store_u32(p, console + 8, 3);
 
     /* Initialize the TIMER 0                                      */
     /* *GPTIMER_SCALER_RELOAD = 40 - 1;                            */
@@ -257,6 +258,8 @@ static void leon3_irq_manager(CPUSPARCState *env, int intno)
 
 static void leon3_generic_hw_init(MachineState *machine)
 {
+    bool gr716 = !strcmp(MACHINE_GET_CLASS(machine)->name, "gr716-devboard");
+    hwaddr console = gr716 ? 0x80300000 : LEON3_UART_OFFSET;
     ram_addr_t ram_size = machine->ram_size;
     const char *bios_name = machine->firmware ?: LEON3_PROM_FILENAME;
     const char *kernel_filename = machine->kernel_filename;
@@ -341,6 +344,15 @@ static void leon3_generic_hw_init(MachineState *machine)
     memory_region_add_subregion(address_space_mem, LEON3_RAM_OFFSET,
                                 machine->ram);
 
+    if (gr716) {
+        MemoryRegion *local = g_new(MemoryRegion, 2);
+
+        memory_region_init_ram(local, NULL, "gr716.data", 0x10000, &error_fatal);
+        memory_region_add_subregion(address_space_mem, 0x30000000, local);
+        memory_region_init_ram(local + 1, NULL, "gr716.sram", 0x20000,
+                               &error_fatal);
+        memory_region_add_subregion(address_space_mem, 0x31000000, local + 1);
+    }
     /* Allocate BIOS */
     prom_size = 8 * MiB;
     memory_region_init_rom(prom, NULL, "Leon3.bios", prom_size, &error_fatal);
@@ -396,7 +408,7 @@ static void leon3_generic_hw_init(MachineState *machine)
              * the machine in an initialized state through a little
              * bootloader.
              */
-            write_bootloader(memory_region_get_ram_ptr(prom), entry);
+            write_bootloader(memory_region_get_ram_ptr(prom), entry, console);
             reset_info->entry = LEON3_PROM_OFFSET;
             for (i = 0; i < machine->smp.cpus; i++) {
                 reset_info->info[i].cpu->env.pc = LEON3_PROM_OFFSET;
@@ -426,10 +438,10 @@ static void leon3_generic_hw_init(MachineState *machine)
     dev = qdev_new(TYPE_GRLIB_APB_UART);
     qdev_prop_set_chr(dev, "chrdev", serial_hd(0));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, LEON3_UART_OFFSET);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, console);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qdev_get_gpio_in(irqmpdev, LEON3_UART_IRQ));
-    grlib_apb_pnp_add_entry(apb_pnp, LEON3_UART_OFFSET, 0xFFF,
+    grlib_apb_pnp_add_entry(apb_pnp, console, 0xFFF,
                             GRLIB_VENDOR_GAISLER, GRLIB_APBUART_DEV, 1,
                             LEON3_UART_IRQ, GRLIB_APBIO_AREA);
 }
@@ -444,3 +456,11 @@ static void leon3_generic_machine_init(MachineClass *mc)
 }
 
 DEFINE_MACHINE("leon3_generic", leon3_generic_machine_init)
+
+static void gr716_class_init(MachineClass *mc)
+{
+    leon3_generic_machine_init(mc);
+    mc->desc = "GR716 development board (LEON3 polling subset)";
+    mc->max_cpus = 1;
+}
+DEFINE_MACHINE("gr716-devboard", gr716_class_init)

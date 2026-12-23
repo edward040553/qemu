@@ -1,4 +1,6 @@
 riscv_ss = ss.source_set()
+riscv_ss.add(when: 'CONFIG_RV_KITS', if_true: files('rv_kits.c'))
+riscv_ss.add(when: 'CONFIG_RV32_FPGA_BOARDS', if_true: files('miv.c', 'litex_board.c'))
 riscv_ss.add(files('aia.c'))
 riscv_ss.add(files('boot.c'))
 riscv_ss.add(files('device-common.c'))

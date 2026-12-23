@@ -276,6 +276,7 @@ struct IMXFECState {
 
     /* Buffer used to assemble a Tx frame */
     uint8_t frame[ENET_MAX_FRAME_SIZE];
+    uint32_t phy_id; /* optional board-specific Clause 22 identification */
 };
 
 #endif

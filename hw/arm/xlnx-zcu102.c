@@ -25,6 +25,11 @@
 #include "system/device_tree.h"
 #include "qom/object.h"
 #include "net/can_emu.h"
+#include "chardev/char-fe.h"
+#include "hw/misc/led.h"
+#include "hw/core/irq.h"
+#include "system/address-spaces.h"
+#include "system/reset.h"
 
 struct XlnxZCU102 {
     MachineState parent_obj;
@@ -37,11 +42,209 @@ struct XlnxZCU102 {
     CanBusState *canbus[XLNX_ZYNQMP_NUM_CAN];
 
     struct arm_boot_info binfo;
+    MemoryRegion gpio;
+    qemu_irq ds50;
+    uint32_t data, dir, oen;
+    bool sw19;
+    CanBusClientState transceiver;
+    CharFrontend bridge;
+    uint8_t wire[16];
+    unsigned used;
 };
 
 #define TYPE_ZCU102_MACHINE   MACHINE_TYPE_NAME("xlnx-zcu102")
 OBJECT_DECLARE_SIMPLE_TYPE(XlnxZCU102, ZCU102_MACHINE)
 
+
+/* ZCU PS wiring, UG1182, UG1267 and UG1244. PL pins require a bitstream. */
+#define SW19 BIT(22)
+#define DS50 BIT(23)
+
+static void zcu_drive(XlnxZCU102 *s)
+{
+    qemu_set_irq(s->ds50, !!(s->data & s->dir & s->oen & DS50));
+}
+
+static bool zcu_button_get(Object *obj, Error **errp)
+{
+    return ZCU102_MACHINE(obj)->sw19;
+}
+
+static void zcu_button_set(Object *obj, bool value, Error **errp)
+{
+    ZCU102_MACHINE(obj)->sw19 = value;
+}
+
+static uint64_t zcu_gpio_read(void *opaque, hwaddr off, unsigned size)
+{
+    XlnxZCU102 *s = opaque;
+
+    switch (off) {
+    case 0x40: return s->data;
+    case 0x60: return (s->data & s->dir & s->oen & DS50) |
+                      (s->sw19 && !(s->dir & SW19) ? SW19 : 0);
+    case 0x204: return s->dir;
+    case 0x208: return s->oen;
+    default: return 0;
+    }
+}
+
+static void zcu_gpio_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+    XlnxZCU102 *s = opaque;
+    uint32_t mask;
+
+    switch (off) {
+    case 0:
+    case 4:
+        mask = (~(v >> 16) & 0xffff) << (off * 4);
+        s->data = (s->data & ~mask) | ((v << (off * 4)) & mask);
+        break;
+    case 0x40: s->data = v; break;
+    case 0x204: s->dir = v; break;
+    case 0x208: s->oen = v; break;
+    }
+    zcu_drive(s);
+}
+
+static const MemoryRegionOps zcu_gpio_ops = {
+    .read = zcu_gpio_read, .write = zcu_gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void zcu_gpio_reset(void *opaque)
+{
+    XlnxZCU102 *s = opaque;
+    s->data = s->dir = s->oen = 0;
+    zcu_drive(s);
+}
+
+/* J98 Classic CAN transport: big-endian id with EFF/RTR, DLC, 3 zero
+ * bytes, 8 data bytes. A chardev represents the external transceiver. */
+static bool zcu_can_ready(CanBusClientState *client)
+{
+    return true;
+}
+
+static ssize_t zcu_can_out(CanBusClientState *client,
+                           const qemu_can_frame *frames, size_t n)
+{
+    XlnxZCU102 *s = container_of(client, XlnxZCU102, transceiver);
+
+    for (size_t i = 0; i < n; i++) {
+        const qemu_can_frame *f = &frames[i];
+        uint8_t buf[16] = { 0 };
+
+        /* xlnx-zynqmp-can passes raw FIFO identifiers and LE data words. */
+        uint32_t raw = f->can_id;
+        uint32_t id = raw >> 21;
+
+        if (raw & BIT(19)) {
+            id = QEMU_CAN_EFF_FLAG | (id << 18) | ((raw >> 1) & 0x3ffff);
+        }
+        if (raw & (raw & BIT(19) ? 1 : BIT(20))) {
+            id |= QEMU_CAN_RTR_FLAG;
+        }
+        if (f->can_dlc > 8) {
+            continue;
+        }
+        stl_be_p(buf, id);
+        buf[4] = f->can_dlc;
+        if (!(id & QEMU_CAN_RTR_FLAG)) {
+            for (int j = 0; j < buf[4]; j++) {
+                buf[8 + j] = f->data[j ^ 3];
+            }
+        }
+        qemu_chr_fe_write_all(&s->bridge, buf, sizeof(buf));
+    }
+    return n;
+}
+
+static CanBusClientInfo zcu_can_info = {
+    .can_receive = zcu_can_ready, .receive = zcu_can_out,
+};
+
+static int zcu_can_space(void *opaque)
+{
+    XlnxZCU102 *s = opaque;
+    return sizeof(s->wire) - s->used;
+}
+
+static void zcu_can_in(void *opaque, const uint8_t *buf, int len)
+{
+    XlnxZCU102 *s = opaque;
+
+    if (len <= 0 || len > zcu_can_space(s)) {
+        return;
+    }
+    memcpy(s->wire + s->used, buf, len);
+    s->used += len;
+    if (s->used == sizeof(s->wire)) {
+        qemu_can_frame f = { .can_id = ldl_be_p(s->wire), .can_dlc = s->wire[4] };
+
+        s->used = 0;
+        if (f.can_dlc <= 8 && !(f.can_id & QEMU_CAN_ERR_FLAG) &&
+            ((f.can_id & QEMU_CAN_EFF_FLAG) ||
+             !(f.can_id & ~(QEMU_CAN_SFF_MASK | QEMU_CAN_RTR_FLAG)))) {
+            uint32_t id = f.can_id & QEMU_CAN_EFF_MASK;
+            bool rtr = f.can_id & QEMU_CAN_RTR_FLAG;
+
+            if (f.can_id & QEMU_CAN_EFF_FLAG) {
+                f.can_id = ((id >> 18) << 21) | BIT(20) | BIT(19) |
+                           ((id & 0x3ffff) << 1) | rtr;
+            } else {
+                f.can_id = (id << 21) | (rtr ? BIT(20) : 0);
+            }
+            for (int i = 0; !rtr && i < f.can_dlc; i++) {
+                f.data[i ^ 3] = s->wire[8 + i];
+            }
+            can_bus_client_send(&s->transceiver, &f, 1);
+        }
+    }
+}
+
+static void zcu_wiring(XlnxZCU102 *s)
+{
+    Object *obj = OBJECT(s);
+    Chardev *can1 = qemu_chr_find("can1");
+
+    if (strcmp(MACHINE_GET_CLASS(s)->name, "zcu104-ps")) {
+        LEDState *led = led_create_simple(obj, GPIO_POLARITY_ACTIVE_HIGH,
+                                          LED_COLOR_GREEN, "DS50");
+        s->ds50 = qdev_get_gpio_in(DEVICE(led), 0);
+        object_property_add_bool(obj, "sw19", zcu_button_get, zcu_button_set);
+        memory_region_init_io(&s->gpio, obj, &zcu_gpio_ops, s,
+                              "ps.gpio", 0x1000);
+        memory_region_add_subregion(get_system_memory(), 0xff0a0000, &s->gpio);
+        qemu_register_reset(zcu_gpio_reset, s);
+    }
+    if (can1) {
+        if (!s->canbus[1]) {
+            error_report("J98 requires canbus1");
+            exit(1);
+        }
+        qemu_chr_fe_init(&s->bridge, can1, &error_fatal);
+        s->transceiver.info = &zcu_can_info;
+        can_bus_insert_client(s->canbus[1], &s->transceiver);
+        qemu_chr_fe_set_handlers(&s->bridge, zcu_can_space, zcu_can_in,
+                                 NULL, NULL, s, NULL, true);
+    }
+}
+
+static void zcu_ps_class(ObjectClass *oc, const void *data)
+{
+    MACHINE_CLASS(oc)->desc = data;
+}
+
+#define ZCU_PS(id, desc) { .name = MACHINE_TYPE_NAME(id), \
+    .parent = TYPE_ZCU102_MACHINE, .class_init = zcu_ps_class, .class_data = desc }
+
+static const TypeInfo zcu_boards[] = {
+    ZCU_PS("zcu102-ps", "ZCU102 XCZU9EG PS peripherals"),
+    ZCU_PS("zcu104-ps", "ZCU104 XCZU7EV PS peripherals"),
+    ZCU_PS("zcu106-ps", "ZCU106 XCZU7EV PS peripherals"),
+};
 
 static bool zcu102_get_secure(Object *obj, Error **errp)
 {
@@ -163,7 +366,12 @@ static void xlnx_zcu102_init(MachineState *machine)
         g_free(bus_name);
     }
 
+    s->soc.ps_board = strcmp(object_get_typename(OBJECT(machine)),
+                             TYPE_ZCU102_MACHINE) != 0;
     qdev_realize(DEVICE(&s->soc), NULL, &error_fatal);
+    if (s->soc.ps_board) {
+        zcu_wiring(s);
+    }
 
     /* Attach bbram backend, if given */
     bbram_attach_drive(&s->soc.bbram);
@@ -307,6 +515,9 @@ static const TypeInfo xlnx_zcu102_machine_init_typeinfo = {
 static void xlnx_zcu102_machine_init_register_types(void)
 {
     type_register_static(&xlnx_zcu102_machine_init_typeinfo);
+    for (int i = 0; i < ARRAY_SIZE(zcu_boards); i++) {
+        type_register_static(&zcu_boards[i]);
+    }
 }
 
 type_init(xlnx_zcu102_machine_init_register_types)

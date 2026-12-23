@@ -128,6 +128,7 @@ config OMAP
 
 config REALVIEW
     bool
+    select LED
     default y
     depends on TCG && ARM
     imply PCI_DEVICES
@@ -260,6 +261,7 @@ config VEXPRESS
 
 config ZYNQ
     bool
+    select LED
     default y
     depends on TCG && ARM
     select A9MPCORE
@@ -279,6 +281,8 @@ config ZYNQ
 
 config ARM_V7M
     bool
+    select KIT_DWMAC
+    select LED
     # currently v7M must be included in a TCG build due to translate.c
     default y
     depends on TCG && ARM
@@ -371,6 +375,9 @@ config STM32F205_SOC
 
 config STM32F405_SOC
     bool
+    select LED
+    select STM32L4X5_GPIO
+    select STM32L4X5_USART
     select ARM_V7M
     select OR_IRQ
     select STM32_RCC
@@ -401,6 +408,7 @@ config STM32L4X5_SOC
 
 config XLNX_ZYNQMP_ARM
     bool
+    select LED
     default y if PIXMAN
     depends on TCG && AARCH64
     select AHCI_SYSBUS
@@ -608,6 +616,7 @@ config FSL_IMX8MP
 
 config FSL_IMX8MP_EVK
     bool
+    select LED
     default y
     depends on AARCH64
     depends on TCG
@@ -731,3 +740,12 @@ config AXIADO_EVK
     default y
     depends on TCG && ARM
     select AXIADO_SOC
+
+config AP_KITS
+    bool
+    select IMX_FEC
+    select LED
+    default y
+    depends on TCG && ARM
+    select SERIAL_MM
+    select PL011

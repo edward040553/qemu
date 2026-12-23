@@ -11,6 +11,7 @@ config IBEX
 
 config MICROCHIP_PFSOC
     bool
+    select LED
     default y
     depends on RISCV64
     select CADENCE_SDHCI
@@ -195,3 +196,19 @@ config MILKV_DUO
     depends on RISCV64
     default y
     select SOPHGO_CV1800B
+
+config RV32_FPGA_BOARDS
+    bool
+    default y
+    depends on RISCV32
+    select LED
+    select RISCV_ACLINT
+    select SIFIVE_PLIC
+
+config RV_KITS
+    bool
+    select KIT_DWMAC
+    select LED
+    default y
+    depends on TCG && (RISCV32 || RISCV64)
+    select SERIAL_MM

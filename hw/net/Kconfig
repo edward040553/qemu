@@ -165,3 +165,6 @@ config CAN_FLEXCAN
 
 config TC397_GETH
     bool
+
+config KIT_DWMAC
+    bool

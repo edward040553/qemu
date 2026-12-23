@@ -19,6 +19,9 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qom/object.h"
+#include "hw/misc/led.h"
+#include "hw/core/boards.h"
+#include "qapi/visitor.h"
 
 #define LOCK_VALUE 0xa05f
 
@@ -33,6 +36,8 @@ struct arm_sysctl_state {
 
     uint32_t sys_id;
     uint32_t leds;
+    bool sw[8];
+    qemu_irq lamp[8];
     uint16_t lockval;
     uint32_t cfgdata1;
     uint32_t cfgdata2;
@@ -93,12 +98,26 @@ static int board_id(arm_sysctl_state *s)
     return (s->sys_id >> 16) & 0xfff;
 }
 
+static void user_switch(Object *obj, Visitor *v, const char *name, void *opaque,
+                        Error **errp)
+{
+    visit_type_bool(v, name, opaque, errp);
+}
+
+static void arm_sysctl_leds(arm_sysctl_state *s, uint32_t value)
+{
+    s->leds = value;
+    for (int i = 0; i < 8; i++) {
+        qemu_set_irq(s->lamp[i], (value >> i) & 1);
+    }
+}
+
 static void arm_sysctl_reset(DeviceState *d)
 {
     arm_sysctl_state *s = ARM_SYSCTL(d);
     int i;
 
-    s->leds = 0;
+    arm_sysctl_leds(s, 0);
     s->lockval = 0;
     s->cfgdata1 = 0;
     s->cfgdata2 = 0;
@@ -132,10 +151,13 @@ static uint64_t arm_sysctl_read(void *opaque, hwaddr offset,
     switch (offset) {
     case 0x00: /* ID */
         return s->sys_id;
-    case 0x04: /* SW */
-        /* General purpose hardware switches.
-           We don't have a useful way of exposing these to the user.  */
-        return 0;
+    case 0x04: { /* S6 */
+        uint32_t bits = 0;
+        for (int i = 0; i < 8; i++) {
+            bits |= s->sw[i] << i;
+        }
+        return bits;
+    }
     case 0x08: /* LED */
         return s->leds;
     case 0x20: /* LOCK */
@@ -391,7 +413,7 @@ static void arm_sysctl_write(void *opaque, hwaddr offset,
 
     switch (offset) {
     case 0x08: /* LED */
-        s->leds = val;
+        arm_sysctl_leds(s, val);
         break;
     case 0x0c: /* OSC0 */
     case 0x10: /* OSC1 */
@@ -611,6 +633,19 @@ static void arm_sysctl_realize(DeviceState *d, Error **errp)
 {
     arm_sysctl_state *s = ARM_SYSCTL(d);
 
+    Object *machine = qdev_get_machine();
+    if (object_dynamic_cast(machine, MACHINE_TYPE_NAME("versatilepb")) ||
+        object_dynamic_cast(machine, MACHINE_TYPE_NAME("vexpress-a9"))) {
+        for (int i = 0; i < 8; i++) {
+            g_autofree char *name = g_strdup_printf("LED%d", i);
+            g_autofree char *key = g_strdup_printf("S6.%d", i + 1);
+            LEDState *led = led_create_simple(machine, GPIO_POLARITY_ACTIVE_HIGH,
+                                              LED_COLOR_GREEN, name);
+            s->lamp[i] = qdev_get_gpio_in(DEVICE(led), 0);
+            object_property_add(machine, key, "bool", user_switch, user_switch,
+                                NULL, &s->sw[i]);
+        }
+    }
     s->db_clock = g_new0(uint32_t, s->db_num_clocks);
 }
 

@@ -1435,11 +1435,17 @@ static void gem_transmit(CadenceGEMState *s)
 
 static void gem_phy_reset(CadenceGEMState *s)
 {
+    /* Only identification and basic Clause 22 status are emulated. */
+    static const uint32_t phy_ids[] = {
+        0x01410cc2, 0x2000a231, 0x01410dd0, 0x00070660, 0x001cc916, 0x00221620,
+    };
+    uint32_t id = phy_ids[s->phy_model < ARRAY_SIZE(phy_ids) ? s->phy_model : 0];
+
     memset(&s->phy_regs[0], 0, sizeof(s->phy_regs));
     s->phy_regs[PHY_REG_CONTROL] = 0x1140;
     s->phy_regs[PHY_REG_STATUS] = 0x7969;
-    s->phy_regs[PHY_REG_PHYID1] = 0x0141;
-    s->phy_regs[PHY_REG_PHYID2] = 0x0CC2;
+    s->phy_regs[PHY_REG_PHYID1] = id >> 16;
+    s->phy_regs[PHY_REG_PHYID2] = id & 0xffff;
     s->phy_regs[PHY_REG_ANEGADV] = 0x01E1;
     s->phy_regs[PHY_REG_LINKPABIL] = 0xCDE1;
     s->phy_regs[PHY_REG_ANEGEXP] = 0x000F;
@@ -1841,6 +1847,7 @@ static const Property gem_properties[] = {
                        jumbo_max_len, 10240),
     DEFINE_PROP_BOOL("pcs-enabled", CadenceGEMState,
                        pcs_enabled, false),
+    DEFINE_PROP_UINT8("phy-model", CadenceGEMState, phy_model, 0),
     DEFINE_PROP_BOOL("phy-connected", CadenceGEMState, phy_connected, true),
     DEFINE_PROP_LINK("phy-consumer", CadenceGEMState, phy_consumer,
                      TYPE_CADENCE_GEM, CadenceGEMState *),

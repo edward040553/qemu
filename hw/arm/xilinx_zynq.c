@@ -21,6 +21,9 @@
 #include "hw/core/sysbus.h"
 #include "hw/arm/boot.h"
 #include "net/net.h"
+#include "hw/misc/led.h"
+#include "hw/core/irq.h"
+#include "system/address-spaces.h"
 #include "system/system.h"
 #include "hw/core/boards.h"
 #include "hw/block/flash.h"
@@ -102,18 +105,151 @@ static void zynq_write_board_setup(ARMCPU *cpu,
                        sizeof(board_setup_blob), BOARD_SETUP_ADDR);
 }
 
-static void gem_init(uint32_t base, qemu_irq irq)
+/* ZedBoard Rev E.1, ADI ADV7511 gpio_bd wiring in PL. */
+typedef struct ZedBoard {
+    ZynqMachineState parent;
+    MemoryRegion gpio;
+    qemu_irq led[8];
+    CadenceGEMState *mars_gem;
+    uint32_t input[4], data[4], dir[4], oen[4];
+} ZedBoard;
+
+static void zed_drive(ZedBoard *s)
+{
+    if (s->mars_gem) {
+        /* MIO15 low lights LED1# and routes MIO52/53 away from MDIO. */
+        bool low = (s->dir[0] & s->oen[0] & ~s->data[0] & BIT(15)) != 0;
+        s->mars_gem->phy_connected = !low;
+        s->input[0] = BIT(15);
+        qemu_set_irq(s->led[0], low);
+        return;
+    }
+    uint32_t val = s->data[2] & s->dir[2] & s->oen[2];
+
+    for (int i = 0; i < 8; i++) {
+        qemu_set_irq(s->led[i], (val >> (19 + i)) & 1);
+    }
+}
+
+static void zed_reset(void *opaque)
+{
+    ZedBoard *s = opaque;
+
+    memset(s->data, 0, sizeof(s->data));
+    memset(s->dir, 0, sizeof(s->dir));
+    memset(s->oen, 0, sizeof(s->oen));
+    zed_drive(s);
+}
+
+static uint64_t zed_read(void *opaque, hwaddr off, unsigned size)
+{
+    ZedBoard *s = opaque;
+    int bank = (off >> 2) & 3;
+
+    if (off >= 0x40 && off < 0x50) {
+        return s->data[bank];
+    }
+    if (off >= 0x60 && off < 0x70) {
+        uint32_t outputs = s->dir[bank] & s->oen[bank];
+        return (s->input[bank] & ~outputs) | (s->data[bank] & outputs);
+    }
+    if (off >= 0x200 && off < 0x300) {
+        bank = (off >> 6) & 3;
+        switch (off & 63) {
+        case 4: return s->dir[bank];
+        case 8: return s->oen[bank];
+        }
+    }
+    return 0;
+}
+
+static void zed_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
+{
+    ZedBoard *s = opaque;
+    int bank = (off >> 6) & 3;
+
+    if (off < 0x20) {
+        int shift = (off & 4) ? 16 : 0;
+        uint32_t mask = (~(value >> 16) & 65535) << shift;
+        bank = off >> 3;
+        s->data[bank] = (s->data[bank] & ~mask) | ((value << shift) & mask);
+    } else if (off >= 0x40 && off < 0x50) {
+        s->data[(off >> 2) & 3] = value;
+    } else if (off >= 0x200 && off < 0x300) {
+        switch (off & 63) {
+        case 4: s->dir[bank] = value; break;
+        case 8: s->oen[bank] = value; break;
+        }
+    }
+    zed_drive(s);
+}
+
+static const MemoryRegionOps zed_ops = {
+    .read = zed_read, .write = zed_write, .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void zed_key(Object *obj, Visitor *v, const char *name, void *opaque,
+                    Error **errp)
+{
+    ZedBoard *s = (ZedBoard *)obj;
+    int i = GPOINTER_TO_INT(opaque);
+    uint32_t *input = &s->input[i < 2 ? 1 : 2];
+    uint32_t mask = BIT(i < 2 ? i + 18 : i - 2);
+    bool pressed = !!(*input & mask);
+
+    if (visit_type_bool(v, name, &pressed, errp)) {
+        *input = pressed ? *input | mask : *input & ~mask;
+    }
+}
+
+static void zed_gpio(ZedBoard *s)
+{
+    Object *obj = OBJECT(s);
+    static const char *keys[] = { "PB1", "PB2", "BTNC", "BTND", "BTNL", "BTNR", "BTNU" };
+
+    memory_region_init_io(&s->gpio, obj, &zed_ops, s, "zed.gpio", 4096);
+    memory_region_add_subregion(get_system_memory(), 0xe000a000, &s->gpio);
+    if (s->mars_gem) {
+        LEDState *led = led_create_simple(obj, GPIO_POLARITY_ACTIVE_HIGH,
+                                          LED_COLOR_GREEN, "LED1");
+        s->led[0] = qdev_get_gpio_in(DEVICE(led), 0);
+        qemu_register_reset(zed_reset, s);
+        return;
+    }
+    for (int i = 0; i < 8; i++) {
+        g_autofree char *name = g_strdup_printf("LD%d", i);
+        LEDState *led = led_create_simple(obj, GPIO_POLARITY_ACTIVE_HIGH,
+                                          LED_COLOR_RED, name);
+        s->led[i] = qdev_get_gpio_in(DEVICE(led), 0);
+    }
+    for (int i = 0; i < ARRAY_SIZE(keys); i++) {
+        object_property_add(obj, keys[i], "bool", zed_key, zed_key, NULL,
+                            GINT_TO_POINTER(i));
+    }
+    qemu_register_reset(zed_reset, s);
+}
+
+static CadenceGEMState *gem_init(uint32_t base, qemu_irq irq, bool zed, bool mars)
 {
     DeviceState *dev;
     SysBusDevice *s;
 
     dev = qdev_new(TYPE_CADENCE_GEM);
-    qemu_configure_nic_device(dev, true, NULL);
-    object_property_set_int(OBJECT(dev), "phy-addr", 7, &error_abort);
+    if ((!zed && !mars) || base == 0xe000b000) {
+        qemu_configure_nic_device(dev, true, NULL);
+    }
+    if (zed || mars) {
+        object_property_set_bool(OBJECT(dev), "phy-connected", base == 0xe000b000,
+                                 &error_abort);
+        object_property_set_int(OBJECT(dev), "phy-model", mars ? 5 : 2, &error_abort);
+    }
+    object_property_set_int(OBJECT(dev), "phy-addr", mars ? 3 : zed ? 0 : 7, &error_abort);
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
     sysbus_mmio_map(s, 0, base);
     sysbus_connect_irq(s, 0, irq);
+    return CADENCE_GEM(dev);
 }
 
 static inline int zynq_init_spi_flashes(uint32_t base_addr, qemu_irq irq,
@@ -201,6 +337,8 @@ static void ddr_ctrl_init(uint32_t base)
 static void zynq_init(MachineState *machine)
 {
     ZynqMachineState *zynq_machine = ZYNQ_MACHINE(machine);
+    bool mars = !strcmp(MACHINE_GET_CLASS(machine)->name, "mars-zx3-pm3");
+    bool zed = !strcmp(MACHINE_GET_CLASS(machine)->name, "zedboard-adi");
     MemoryRegion *address_space_mem = get_system_memory();
     MemoryRegion *ocm_ram = g_new(MemoryRegion, 1);
     DeviceState *dev, *slcr;
@@ -311,8 +449,11 @@ static void zynq_init(MachineState *machine)
 
     ddr_ctrl_init(0xF8006000);
 
-    gem_init(0xE000B000, pic[54 - GIC_INTERNAL]);
-    gem_init(0xE000C000, pic[77 - GIC_INTERNAL]);
+    CadenceGEMState *gem0 = gem_init(0xE000B000, pic[54 - GIC_INTERNAL], zed, mars);
+    if (mars) {
+        ((ZedBoard *)machine)->mars_gem = gem0;
+    }
+    gem_init(0xE000C000, pic[77 - GIC_INTERNAL], zed, mars);
 
     for (n = 0; n < 2; n++) {
         int hci_irq = n ? 79 : 56;
@@ -383,7 +524,11 @@ static void zynq_init(MachineState *machine)
     create_unimplemented_device("zynq.i2c1", 0xE0005000, 4 * KiB);
     create_unimplemented_device("zynq.can0", 0xE0008000, 4 * KiB);
     create_unimplemented_device("zynq.can1", 0xE0009000, 4 * KiB);
-    create_unimplemented_device("zynq.gpio", 0xE000A000, 4 * KiB);
+    if (zed || mars) {
+        zed_gpio((ZedBoard *)machine);
+    } else {
+        create_unimplemented_device("zynq.gpio", 0xE000A000, 4 * KiB);
+    }
     create_unimplemented_device("zynq.smcc", 0xE000E000, 4 * KiB);
 
     /* Direct Memory Access Controller, PL330, Non-Secure Mode */
@@ -480,9 +625,31 @@ static const TypeInfo zynq_machine_type = {
     .instance_size = sizeof(ZynqMachineState),
 };
 
+static void zed_class(ObjectClass *oc, const void *data)
+{
+    MACHINE_CLASS(oc)->desc = data ? "Enclustra Mars ZX3 R2+ PM3 PS" :
+        "ZedBoard with ADI ADV7511 EMIO wiring";
+    MACHINE_CLASS(oc)->default_ram_size = 512 * MiB;
+}
+
 static void zynq_machine_register_types(void)
 {
+    static const TypeInfo zed = {
+        .name = MACHINE_TYPE_NAME("zedboard-adi"),
+        .parent = TYPE_ZYNQ_MACHINE,
+        .class_init = zed_class,
+        .instance_size = sizeof(ZedBoard),
+    };
+    static const TypeInfo mars = {
+        .name = MACHINE_TYPE_NAME("mars-zx3-pm3"),
+        .parent = TYPE_ZYNQ_MACHINE,
+        .class_init = zed_class,
+        .class_data = "mars",
+        .instance_size = sizeof(ZedBoard),
+    };
     type_register_static(&zynq_machine_type);
+    type_register_static(&mars);
+    type_register_static(&zed);
 }
 
 type_init(zynq_machine_register_types)

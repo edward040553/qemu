@@ -17,6 +17,12 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include <libfdt.h>
+#include "hw/core/irq.h"
+#include "hw/misc/led.h"
+#include "net/can_emu.h"
+#include "chardev/char-fe.h"
+#include "system/reset.h"
+#define TYPE_FRDM MACHINE_TYPE_NAME("frdm-imx8mp")
 
 #define TYPE_IMX8MPEVK_MACHINE MACHINE_TYPE_NAME("imx8mp-evk")
 OBJECT_DECLARE_SIMPLE_TYPE(FslImx8mpEvkState, IMX8MPEVK_MACHINE)
@@ -27,8 +33,15 @@ struct FslImx8mpEvkState {
     FslImx8mpState soc;
     CanBusState *canbus[FSL_IMX8MP_NUM_CANS];
 
+    bool user;
+    CanBusClientState transceiver;
+    CharFrontend bridge;
+    uint8_t wire[16];
+    unsigned used;
     struct arm_boot_info boot_info;
 };
+
+#include "frdm_imx8mp.inc"
 
 static void imx8mp_evk_modify_dtb(const struct arm_boot_info *info, void *fdt)
 {
@@ -114,6 +127,9 @@ static void imx8mp_evk_init(MachineState *machine)
         qdev_realize_and_unref(carddev, bus, &error_fatal);
     }
 
+    if (object_dynamic_cast(OBJECT(machine), TYPE_FRDM)) {
+        frdm_init(s);
+    }
     if (!qtest_enabled()) {
         arm_load_kernel(&s->soc.cpu[0], machine, &s->boot_info);
     }
@@ -155,6 +171,10 @@ static void imx8mp_evk_machine_class_init(ObjectClass *oc, const void *data)
 }
 
 static const TypeInfo imx8mp_evk_machine_types[] = {
+    { .name = TYPE_FRDM, .parent = TYPE_IMX8MPEVK_MACHINE,
+      .class_init = frdm_class },
+    { .name = "frdm-pcal6416", .parent = TYPE_I2C_SLAVE,
+      .instance_size = sizeof(FrdmIO), .class_init = frdm_io_class },
     {
         .name = TYPE_IMX8MPEVK_MACHINE,
         .parent = TYPE_MACHINE,

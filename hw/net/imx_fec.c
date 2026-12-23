@@ -255,6 +255,9 @@ static uint32_t imx_phy_read(IMXFECState *s, int reg)
 
     reg %= 32;
 
+    if (s->phy_id && (reg == 2 || reg == 3)) {
+        return reg == 2 ? s->phy_id >> 16 : s->phy_id & 0xffff;
+    }
     return lan9118_phy_read(&s->mii, reg);
 }
 
@@ -1224,6 +1227,7 @@ static void imx_eth_realize(DeviceState *dev, Error **errp)
 static const Property imx_eth_properties[] = {
     DEFINE_NIC_PROPERTIES(IMXFECState, conf),
     DEFINE_PROP_UINT32("tx-ring-num", IMXFECState, tx_ring_num, 1),
+    DEFINE_PROP_UINT32("phy-id", IMXFECState, phy_id, 0),
     DEFINE_PROP_UINT32("phy-num", IMXFECState, phy_num, 0),
     DEFINE_PROP_BOOL("phy-connected", IMXFECState, phy_connected, true),
     DEFINE_PROP_LINK("phy-consumer", IMXFECState, phy_consumer, TYPE_IMX_FEC,

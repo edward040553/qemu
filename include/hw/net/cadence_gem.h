@@ -77,6 +77,7 @@ struct CadenceGEMState {
 
     /* PHY address */
     uint8_t phy_addr;
+    uint8_t phy_model; /* 0: default, 1: DP83867, 2: 88E151x, 3: VSC8662, 4: RTL8211F, 5: KSZ9031 */
     /* PHY registers backing store */
     uint16_t phy_regs[32];
 
