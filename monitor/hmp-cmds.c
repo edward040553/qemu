@@ -649,8 +649,20 @@ static void memory_dump(MonitorHMP *hmp, int count, int format, int wsize,
         }
         if (is_physical) {
             AddressSpace *as = cs ? cs->as : &address_space_memory;
-            MemTxResult r = address_space_read(as, addr,
-                                               MEMTXATTRS_UNSPECIFIED, buf, l);
+            MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
+            MemTxResult r;
+
+            /* Use a dedicated debug view when the CPU provides one. */
+            if (cs) {
+                MemTxAttrs debug = { .debug = true };
+                int idx = cpu_asidx_from_attrs(cs, debug);
+
+                if (idx != cpu_asidx_from_attrs(cs, (MemTxAttrs) { 0 })) {
+                    as = cpu_get_address_space(cs, idx);
+                    attrs.debug = true;
+                }
+            }
+            r = address_space_read(as, addr, attrs, buf, l);
             if (r != MEMTX_OK) {
                 monitor_hmp_printf(hmp, " Cannot access memory\n");
                 break;

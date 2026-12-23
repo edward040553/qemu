@@ -259,6 +259,20 @@
   'allow-preconfig': true }
 
 ##
+# @CanHostChardevProperties:
+#
+# Properties for a frame-level CAN stream backend.
+#
+# @chardev: ID of the character device carrying CAN1 records
+#
+# @canbus: ID of the virtual CAN bus
+#
+# Since: 11.2
+##
+{ 'struct': 'CanHostChardevProperties',
+  'data': { 'chardev': 'str', 'canbus': 'str' } }
+
+##
 # @CanHostSocketcanProperties:
 #     Properties for can-host-socketcan objects.
 #
@@ -1257,6 +1271,7 @@
     'authz-pam',
     'authz-simple',
     'can-bus',
+    'can-host-chardev',
     { 'name': 'can-host-socketcan',
       'if': 'CONFIG_LINUX' },
     'colo-compare',
@@ -1336,6 +1351,7 @@
       'authz-listfile':             'AuthZListFileProperties',
       'authz-pam':                  'AuthZPAMProperties',
       'authz-simple':               'AuthZSimpleProperties',
+      'can-host-chardev':            'CanHostChardevProperties',
       'can-host-socketcan':         { 'type': 'CanHostSocketcanProperties',
                                       'if': 'CONFIG_LINUX' },
       'colo-compare':               'ColoCompareProperties',

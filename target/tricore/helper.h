@@ -15,6 +15,16 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+DEF_HELPER_FLAGS_1(icr_read, TCG_CALL_NO_WG, i32, env)
+DEF_HELPER_4(st_dd, void, env, i32, i64, i64)
+
+/* TC1.8 range based memory protection. */
+DEF_HELPER_2(mpu_read, i32, env, i32)
+DEF_HELPER_3(mpu_write, void, env, i32, i32)
+DEF_HELPER_FLAGS_4(mpu_check, TCG_CALL_NO_WG, void, env, i32, i32, i32)
+DEF_HELPER_FLAGS_5(data_check, TCG_CALL_NO_WG, void, env, i32, i32, i32, i32)
+DEF_HELPER_FLAGS_6(circ_check, TCG_CALL_NO_WG, void, env, i32, i32, i32, i32, i32)
+
 /* Arithmetic */
 DEF_HELPER_3(add_ssov, i32, env, i32, i32)
 DEF_HELPER_3(add64_ssov, i64, env, i64, i64)
@@ -119,6 +129,13 @@ DEF_HELPER_2(ftoiz, i32, env, i32)
 DEF_HELPER_2(ftou, i32, env, i32)
 DEF_HELPER_2(ftouz, i32, env, i32)
 DEF_HELPER_2(updfl, void, env, i32)
+DEF_HELPER_3(ftoq31, i32, env, i32, i32)
+DEF_HELPER_3(ftoq31z, i32, env, i32, i32)
+DEF_HELPER_3(q31tof, i32, env, i32, i32)
+
+DEF_HELPER_FLAGS_2(mulp_b, TCG_CALL_NO_RWG_SE, i64, i32, i32)
+
+
 /* dvinit */
 DEF_HELPER_3(dvinit_b_13, i64, env, i32, i32)
 DEF_HELPER_3(dvinit_b_131, i64, env, i32, i32)
@@ -129,6 +146,10 @@ DEF_HELPER_FLAGS_2(dvstep, TCG_CALL_NO_RWG_SE, i64, i64, i32)
 DEF_HELPER_FLAGS_2(dvstep_u, TCG_CALL_NO_RWG_SE, i64, i64, i32)
 DEF_HELPER_3(divide, i64, env, i32, i32)
 DEF_HELPER_3(divide_u, i64, env, i32, i32)
+DEF_HELPER_3(divide64, i64, env, i64, i64)
+DEF_HELPER_3(divide64_u, i64, env, i64, i64)
+DEF_HELPER_3(reminder64, i64, env, i64, i64)
+DEF_HELPER_3(reminder64_u, i64, env, i64, i64)
 /* mulh */
 DEF_HELPER_FLAGS_5(mul_h, TCG_CALL_NO_RWG_SE, i64, i32, i32, i32, i32, i32)
 DEF_HELPER_FLAGS_5(mulm_h, TCG_CALL_NO_RWG_SE, i64, i32, i32, i32, i32, i32)
@@ -140,16 +161,17 @@ DEF_HELPER_FLAGS_2(crc32_le, TCG_CALL_NO_RWG_SE, i32, i32, i32)
 DEF_HELPER_FLAGS_3(crcn, TCG_CALL_NO_RWG_SE, i32, i32, i32, i32)
 DEF_HELPER_FLAGS_2(shuffle, TCG_CALL_NO_RWG_SE, i32, i32, i32)
 /* CSA */
-DEF_HELPER_2(call, void, env, i32)
+DEF_HELPER_3(call, void, env, i32, i32)
 DEF_HELPER_1(ret, void, env)
-DEF_HELPER_2(bisr, void, env, i32)
+DEF_HELPER_3(bisr, void, env, i32, i32)
 DEF_HELPER_1(rfe, void, env)
+DEF_HELPER_1(rfh, void, env)
 DEF_HELPER_1(rfm, void, env)
 DEF_HELPER_2(ldlcx, void, env, i32)
 DEF_HELPER_2(lducx, void, env, i32)
 DEF_HELPER_2(stlcx, void, env, i32)
 DEF_HELPER_2(stucx, void, env, i32)
-DEF_HELPER_1(svlcx, void, env)
+DEF_HELPER_2(svlcx, void, env, i32)
 DEF_HELPER_1(svucx, void, env)
 DEF_HELPER_1(rslcx, void, env)
 /* Address mode helper */
@@ -159,6 +181,72 @@ DEF_HELPER_2(circ_update, i32, i32, i32)
 DEF_HELPER_2(psw_write, void, env, i32)
 DEF_HELPER_1(psw_read, i32, env)
 /* Exceptions */
-DEF_HELPER_3(raise_exception_sync, noreturn, env, i32, i32)
+DEF_HELPER_3(raise_exception, noreturn, env, i32, i32)
 
 DEF_HELPER_1(wait, void, env)
+
+DEF_HELPER_2(qemu_excp, void, env, i32)
+DEF_HELPER_2(debug_semihost, void, env, i32)
+
+DEF_HELPER_2(fabs, i32, env, i32)
+DEF_HELPER_3(fmin, i32, env, i32, i32)
+DEF_HELPER_3(fmax, i32, env, i32, i32)
+DEF_HELPER_2(ftoin, i32, env, i32)
+DEF_HELPER_2(ftodf, i64, env, i32)
+DEF_HELPER_2(fneg, i32, env, i32)
+DEF_HELPER_2(ultodf, i64, env, i64)
+DEF_HELPER_2(ltodf, i64, env, i64)
+DEF_HELPER_2(utodf, i64, env, i32)
+DEF_HELPER_2(itodf, i64, env, i32)
+
+DEF_HELPER_2(dabs, i64, env, i64)
+DEF_HELPER_2(dftoi, i32, env, i64)
+DEF_HELPER_2(dftoiz, i32, env, i64)
+DEF_HELPER_2(dftou, i32, env, i64)
+DEF_HELPER_2(dftouz, i32, env, i64)
+DEF_HELPER_2(dftof, i32, env, i64)
+DEF_HELPER_2(dftoin, i32, env, i64)
+DEF_HELPER_2(dftol, i64, env, i64)
+DEF_HELPER_2(dftolz, i64, env, i64)
+DEF_HELPER_2(dftoul, i64, env, i64)
+DEF_HELPER_2(dftoulz, i64, env, i64)
+DEF_HELPER_2(dqseed, i64, env, i64)
+DEF_HELPER_2(dneg, i64, env, i64)
+DEF_HELPER_3(dcmp, i32, env, i64, i64)
+DEF_HELPER_3(ddiv, i64, env, i64, i64)
+DEF_HELPER_3(dmul, i64, env, i64, i64)
+DEF_HELPER_3(dmax, i64, env, i64, i64)
+DEF_HELPER_3(dmin, i64, env, i64, i64)
+DEF_HELPER_3(dadd, i64, env, i64, i64)
+DEF_HELPER_3(dsub, i64, env, i64, i64)
+DEF_HELPER_4(dmadd, i64, env, i64, i64, i64)
+DEF_HELPER_4(dmsub, i64, env, i64, i64, i64)
+DEF_HELPER_2(fault_write, void, env, i32)
+DEF_HELPER_3(record_data_fault, void, env, i32, i32)
+DEF_HELPER_2(tps_read, i32, env, i32)
+DEF_HELPER_3(tps_write, void, env, i32, i32)
+DEF_HELPER_2(corecon_write, void, env, i32)
+DEF_HELPER_2(csfr_prot_check, void, env, i32)
+DEF_HELPER_2(compat_write, void, env, i32)
+
+DEF_HELPER_3(integrity_write, void, env, i32, i32)
+
+DEF_HELPER_1(idle_halt, noreturn, env)
+DEF_HELPER_2(diagnostic_slice_check, void, env, i32)
+
+DEF_HELPER_2(diagnostic_pointer, void, env, i32)
+
+DEF_HELPER_4(store_forensics, void, env, i32, i32, i32)
+
+DEF_HELPER_2(diagnostic_spi_return, void, env, i32)
+
+
+/* These observers read cached architectural globals from env. */
+DEF_HELPER_FLAGS_2(diagnostic_task_window, TCG_CALL_NO_WG, void, env, i32)
+DEF_HELPER_FLAGS_7(tc4x_timeline_pc, TCG_CALL_NO_RWG, void, env, i32, i32,
+                   i32, i32, i32, i32)
+DEF_HELPER_FLAGS_2(tc4x_timeline_ret, TCG_CALL_NO_WG, void, env, i32)
+DEF_HELPER_FLAGS_5(tc4x_mmio_begin, TCG_CALL_NO_RWG, void, env, i32, i32, i32, i32)
+DEF_HELPER_FLAGS_2(tc4x_mmio_end, TCG_CALL_NO_RWG, void, env, i64)
+
+DEF_HELPER_5(memtrace, void, env, i32, i32, i32, i32)

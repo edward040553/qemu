@@ -94,3 +94,5 @@ specific_ss.add(when: ['CONFIG_KVM', 'CONFIG_LOONGARCH_DINTC'],
                if_true: files('loongarch_dintc_kvm.c'))
 
 specific_ss.add(when: 'CONFIG_TRICORE_IRBUS', if_true: files('tricore_ir.c'))
+specific_ss.add(when: 'CONFIG_TC4DX_SOC', if_true: files('tc4x_ir.c'))
+specific_ss.add(when: 'CONFIG_TC4DX_SOC', if_true: files('tricore_ici.c'))

@@ -19,7 +19,11 @@
 
 
 #include "qemu/osdep.h"
+#include "exec/icount.h"
 #include "cpu.h"
+#include "accel/tcg/cpu-ops.h"
+#include "system/tc4x_timeline.h"
+#include "tcg/tcg-op-common.h"
 #include "tcg/tcg-op.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "qemu/qemu-print.h"
@@ -27,19 +31,24 @@
 #include "exec/helper-proto.h"
 #include "exec/helper-gen.h"
 
+#include "tcg/tcg.h"
 #include "tricore-opcodes.h"
 #include "exec/translator.h"
 #include "exec/translation-block.h"
 #include "exec/target_page.h"
 #include "exec/log.h"
+#include "semihosting/semihost.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
 #undef  HELPER_H
 
+#define IS_USER(s) 1
+
 #define DISAS_EXIT        DISAS_TARGET_0
 #define DISAS_EXIT_UPDATE DISAS_TARGET_1
 #define DISAS_JUMP        DISAS_TARGET_2
+#define DISAS_IRQ_CHECK   DISAS_TARGET_3
 
 /*
  * TCG registers
@@ -78,9 +87,39 @@ typedef struct DisasContext {
     /* Routine used to access memory */
     int mem_idx;
     int priv;
+    bool mpu_enabled;
+    bool global_write_allowed;
+    unsigned mpu_checked;
+    /* Only adjacent decoded MOVH.A -> LEA -> CALLI, reset at every TB. */
+    uint32_t calli_constant;
+    unsigned calli_stage, calli_reg;
+    uint32_t hflags, saved_hflags;
     uint64_t features;
     uint32_t icr_ie_mask, icr_ie_offset;
 } DisasContext;
+
+static bool constant_calli_enabled;
+static bool spi_return_trace_enabled;
+static bool pointer_slots_enabled;
+static bool pointer_trace_enabled;
+static bool guest_insns_trace_enabled;
+static bool calli_lookup_enabled;
+
+static void __attribute__((constructor)) translate_env_init(void)
+{
+    const char *constant_calli = getenv("TC4X_CONST_CALLI");
+
+    constant_calli_enabled =
+        !(constant_calli && !strcmp(constant_calli, "0"));
+    spi_return_trace_enabled = getenv("TC4X_SPI_RETURN") != NULL;
+    pointer_slots_enabled = getenv("TC4X_POINTER_SLOTS") != NULL;
+    pointer_trace_enabled = getenv("TC4X_PTRTRACE") != NULL;
+    guest_insns_trace_enabled = getenv("TC4X_GUEST_INSNS_TRACE") != NULL;
+    const char *calli_lookup = getenv("TC4X_CALLI_LOOKUP");
+
+    calli_lookup_enabled =
+        !(calli_lookup && !strcmp(calli_lookup, "0"));
+}
 
 static int has_feature(DisasContext *ctx, int feature)
 {
@@ -104,10 +143,17 @@ void tricore_cpu_dump_state(CPUState *cs, FILE *f, int flags)
 
     qemu_fprintf(f, "PC: " TARGET_FMT_lx, env->PC);
     qemu_fprintf(f, " PSW: " TARGET_FMT_lx, psw);
-    qemu_fprintf(f, " ICR: " TARGET_FMT_lx, env->ICR);
+    qemu_fprintf(f, " ICR: " TARGET_FMT_lx, tricore_cpu_icr_read(env));
     qemu_fprintf(f, "\nPCXI: " TARGET_FMT_lx, env->PCXI);
     qemu_fprintf(f, " FCX: " TARGET_FMT_lx, env->FCX);
     qemu_fprintf(f, " LCX: " TARGET_FMT_lx, env->LCX);
+    qemu_fprintf(f, "\nBIV: %08x BTV: %08x ISP: %08x CORE_ID: %u TIN: %u",
+                 env->BIV, env->BTV, env->ISP, env->CORE_ID, env->tin);
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        qemu_fprintf(f, "\nCORECON: %08x PRS: %u PPRS: %u", env->SYSCON,
+                     extract32(psw, 12, 2) | (extract32(psw, 15, 1) << 2),
+                     env->PPRS);
+    }
 
     for (i = 0; i < 16; ++i) {
         if ((i & 3) == 0) {
@@ -196,34 +242,285 @@ void tricore_cpu_dump_state(CPUState *cs, FILE *f, int flags)
 } while (0)
 
 #define EA_ABS_FORMAT(con) (((con & 0x3C000) << 14) + (con & 0x3FFF))
+#define EA_ABS_LHA_FORMAT(con) (con << 14)
 #define EA_B_ABSOLUT(con) (((offset & 0xf00000) << 8) | \
                            ((offset & 0x0fffff) << 1))
 
-/* For two 32-bit registers used a 64-bit register, the first
-   registernumber needs to be even. Otherwise we trap. */
-static void generate_trap(DisasContext *ctx, int class, int tin);
+static void gen_save_pc(uint32_t pc)
+{
+    tcg_gen_movi_i32(cpu_PC, pc);
+}
+
+// generate trap
+static void generate_trap_cond(DisasContext *ctx, uint8_t tclass, uint8_t tin)
+{
+    gen_save_pc(ctx->base.pc_next);
+    gen_helper_raise_exception(tcg_env, tcg_constant_i32(tclass), tcg_constant_i32(tin));
+}
+
+// generate trap and stop transation
+static void generate_trap(DisasContext *ctx, uint8_t tclass, uint8_t tin)
+{
+    gen_save_pc(ctx->base.pc_next);
+    gen_helper_raise_exception(tcg_env, tcg_constant_i32(tclass), tcg_constant_i32(tin));
+    ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+/* Stop host-side decoding on OPD before indexing past a register group.
+ * All callers are void generators; emitting a guest trap alone is not enough.
+ */
 #define CHECK_REG_PAIR(reg) do {                      \
     if (reg & 0x1) {                                  \
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD); \
+        return;                                      \
     }                                                 \
 } while (0)
 
+#define CHECK_REG_QUAD(reg)                               \
+    do {                                                  \
+        if (reg & 0x3) {                                  \
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD); \
+            return;                                       \
+        }                                                 \
+    } while (0)
+
+// check for "different segment" MEM trap
+static void gen_check_mem_trap(DisasContext *ctx, TCGv_i32 base, int offset)
+{
+    if (offset) {
+        TCGv_i32 seg = tcg_temp_new_i32();
+        tcg_gen_addi_i32(seg, base, offset);
+        tcg_gen_xor_i32(seg, seg, base);
+        TCGLabel *l_ok = gen_new_label();
+        tcg_gen_brcondi_i32(TCG_COND_LTU, seg, 1 << (32 - 4), l_ok);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            tcg_gen_addi_i32(seg, base, offset);
+            gen_helper_record_data_fault(tcg_env, seg,
+                                          tcg_constant_i32(TRICORE_DSTR_SDE));
+        }
+        generate_trap_cond(ctx, TRAPC_INSN_ERR, TIN2_MEM);
+        gen_set_label(l_ok);
+    }
+}
+
+/* TC4 DSTR.SDE: original base and actual access must share a segment. */
+static void gen_check_ea_segment(DisasContext *ctx, TCGv_i32 base,
+                                 TCGv_i32 address)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        TCGv_i32 segment = tcg_temp_new_i32();
+        TCGLabel *same_segment = gen_new_label();
+
+        tcg_gen_xor_i32(segment, base, address);
+        tcg_gen_andi_i32(segment, segment, 0xf0000000u);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, segment, 0, same_segment);
+        gen_helper_record_data_fault(tcg_env, address,
+                                      tcg_constant_i32(TRICORE_DSTR_SDE));
+        generate_trap_cond(ctx, TRAPC_INSN_ERR, TIN2_MEM);
+        gen_set_label(same_segment);
+    }
+}
+
 /* Functions for load/save to/from memory */
+
+static void gen_data_check(DisasContext *ctx, TCGv_i32 address, unsigned size,
+                            unsigned align, unsigned access)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18) &&
+        (ctx->mpu_checked & access) != access) {
+        TCGLabel *done = NULL;
+
+        if (!ctx->mpu_enabled &&
+            (access == TRICORE_MPU_READ || access == TRICORE_MPU_WRITE)) {
+            TCGv_i32 check = tcg_temp_new_i32();
+            TCGLabel *slow = gen_new_label();
+
+            /* A naturally aligned normal-memory transfer cannot cross a
+             * segment or page boundary. With the core MPU disabled its
+             * remaining bus/APU checks are performed by the TLB/ROMD path.
+             * Keep NULL, peripherals, unaligned accesses and locked RMW on
+             * the full helper path, including their fault precedence. */
+            done = gen_new_label();
+            tcg_gen_subi_i32(check, address, size);
+            tcg_gen_brcondi_i32(TCG_COND_GEU, check, 0xe0000000u - size,
+                                slow);
+            tcg_gen_andi_i32(check, address, MAX(size, align) - 1);
+            tcg_gen_brcondi_i32(TCG_COND_EQ, check, 0, done);
+            gen_set_label(slow);
+        }
+        gen_helper_data_check(tcg_env, address, tcg_constant_i32(size),
+                              tcg_constant_i32(align), tcg_constant_i32(access));
+        if (done) {
+            gen_set_label(done);
+        }
+        ctx->mpu_checked |= access;
+    }
+}
+
+static void gen_check_global_write(DisasContext *ctx, unsigned reg)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18) && !ctx->global_write_allowed &&
+        (reg == 0 || reg == 1 || reg == 8 || reg == 9)) {
+        generate_trap(ctx, TRAPC_PROT, TIN1_GRWP);
+    }
+}
+
+static void gen_circ_check(DisasContext *ctx, unsigned reg, unsigned size,
+                           unsigned align, unsigned access)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        gen_helper_circ_check(tcg_env, cpu_gpr_a[reg], cpu_gpr_a[reg + 1],
+                              tcg_constant_i32(size), tcg_constant_i32(align),
+                              tcg_constant_i32(access));
+        ctx->mpu_checked |= access;
+    }
+}
+
+/* TC1.8 circular data words wrap on halfwords, address words on words. */
+static void gen_circ_ldst(DisasContext *ctx, unsigned value_reg,
+                          unsigned base_reg, unsigned size, int offset,
+                          bool address_reg, bool load)
+{
+    TCGv_i32 base = tcg_temp_new_i32();
+    TCGv_i32 packed = tcg_temp_new_i32();
+    TCGv_i32 index = tcg_temp_new_i32();
+    TCGv_i32 length = tcg_temp_new_i32();
+    TCGv_i32 ea = tcg_temp_new_i32();
+    TCGv_i32 part[4];
+    TCGv_i32 *regs = address_reg ? cpu_gpr_a : cpu_gpr_d;
+    unsigned beat = address_reg ? 4 : 2;
+    unsigned count = size / beat;
+    MemOp mop = address_reg ? MO_LEUL : MO_LEUW;
+
+    /* Keep both source address registers until all memory reads complete. */
+    tcg_gen_mov_i32(base, cpu_gpr_a[base_reg]);
+    tcg_gen_mov_i32(packed, cpu_gpr_a[base_reg + 1]);
+    tcg_gen_ext16u_i32(index, packed);
+    tcg_gen_shri_i32(length, packed, 16);
+    for (unsigned i = 0; i < count; i++) {
+        part[i] = tcg_temp_new_i32();
+        tcg_gen_addi_i32(ea, index, i * beat);
+        tcg_gen_remu_i32(ea, ea, length);
+        tcg_gen_add_i32(ea, base, ea);
+        if (load) {
+            tcg_gen_qemu_ld_i32(part[i], ea, ctx->mem_idx, mop);
+        } else {
+            tcg_gen_shri_i32(part[i], regs[value_reg + i * beat / 4],
+                             (i * beat % 4) * 8);
+            tcg_gen_qemu_st_i32(part[i], ea, ctx->mem_idx, mop);
+        }
+    }
+    if (load) {
+        for (unsigned i = 0; i < size / 4; i++) {
+            if (address_reg) {
+                tcg_gen_mov_i32(regs[value_reg + i], part[i]);
+            } else {
+                tcg_gen_deposit_i32(regs[value_reg + i], part[2 * i],
+                                    part[2 * i + 1], 16, 16);
+            }
+        }
+    }
+    /* Index writeback wins if the load destination overlaps the pair. */
+    gen_helper_circ_update(cpu_gpr_a[base_reg + 1], packed,
+                            tcg_constant_i32(offset));
+}
+
+static bool is_address_reg(TCGv_i32 value)
+{
+    for (unsigned i = 0; i < 16; i++) {
+        if (value == cpu_gpr_a[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static unsigned data_alignment(MemOp op, bool address_reg)
+{
+    unsigned align = 1 << memop_alignment_bits(op);
+    unsigned minimum = address_reg ? 4 : (op & MO_SIZE) ? 2 : 1;
+
+    return MAX(align, minimum);
+}
+
+static void gen_store_forensics(DisasContext *ctx, TCGv_i32 addr, unsigned size)
+{
+    TCGv_i32 offset = tcg_temp_new_i32();
+    TCGLabel *skip = gen_new_label();
+    tcg_gen_andi_i32(offset, addr, 0x0fffffff);
+    tcg_gen_subi_i32(offset, offset, 0x1a9e8 - size + 1);
+    tcg_gen_brcondi_i32(TCG_COND_GEU, offset, size + 3, skip);
+    gen_helper_store_forensics(tcg_env, addr, tcg_constant_i32(ctx->base.pc_next), tcg_constant_i32(size));
+    gen_set_label(skip);
+}
+
+/* Bounded read-only byte-access diagnostic, explicitly enabled by PC range. */
+static void gen_memtrace_32(DisasContext *ctx, TCGv_i32 value,
+                            TCGv_i32 address, MemOp op, unsigned permission)
+{
+    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) {
+        TCGv_i64 wide = tcg_temp_new_i64();
+
+        tcg_gen_extu_i32_i64(wide, value);
+        gen_helper_tc4x_mmio_end(tcg_env, wide);
+    }
+    if ((op & MO_SIZE) == MO_8 && tricore_memtrace_pc(ctx->base.pc_next)) {
+        gen_helper_memtrace(tcg_env, tcg_constant_i32(ctx->base.pc_next),
+                            address, value,
+                            tcg_constant_i32(permission == TRICORE_MPU_WRITE));
+    }
+}
+
+static void gen_memtrace_64(DisasContext *ctx, TCGv_i64 value,
+                            TCGv_i32 address, MemOp op, unsigned permission)
+{
+    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) {
+        gen_helper_tc4x_mmio_end(tcg_env, value);
+    }
+}
+
+/* Check the effective address once, including split quad-word transfers. */
+#define GEN_MPU_MEMOP(kind, bits, permission, address_reg) \
+static void gen_mpu_##kind##_i##bits(DisasContext *ctx, TCGv_i##bits value, \
+                                    TCGv_i32 address, MemOp op) \
+{ \
+    gen_data_check(ctx, address, 1 << (op & MO_SIZE), \
+                   data_alignment(op, address_reg), permission); \
+    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) { \
+        gen_helper_tc4x_mmio_begin(tcg_env, \
+            tcg_constant_i32(ctx->base.pc_next), address, \
+            tcg_constant_i32(memop_size(op)), \
+            tcg_constant_i32(permission == TRICORE_MPU_WRITE)); \
+    } \
+    tcg_gen_qemu_##kind##_i##bits(value, address, ctx->mem_idx, op); \
+    gen_memtrace_##bits(ctx, value, address, op, permission); \
+    if (permission == TRICORE_MPU_WRITE && getenv("TC4X_STORE_WATCH")) { \
+        gen_store_forensics(ctx, address, 1 << (op & MO_SIZE)); \
+    } \
+}
+
+GEN_MPU_MEMOP(ld, 32, TRICORE_MPU_READ, is_address_reg(value))
+GEN_MPU_MEMOP(ld, 64, TRICORE_MPU_READ, false)
+GEN_MPU_MEMOP(st, 32, TRICORE_MPU_WRITE, is_address_reg(value))
+GEN_MPU_MEMOP(st, 64, TRICORE_MPU_WRITE, false)
+#undef GEN_MPU_MEMOP
 
 static void gen_offset_ld(DisasContext *ctx, TCGv_i32 r1, TCGv_i32 r2,
                           int16_t con, MemOp mop)
 {
     TCGv_i32 temp = tcg_temp_new_i32();
+    gen_check_mem_trap(ctx, r2, con);
     tcg_gen_addi_i32(temp, r2, con);
-    tcg_gen_qemu_ld_i32(r1, temp, ctx->mem_idx, mop);
+    gen_mpu_ld_i32(ctx, r1, temp, mop);
 }
 
 static void gen_offset_st(DisasContext *ctx, TCGv_i32 r1, TCGv_i32 r2,
                           int16_t con, MemOp mop)
 {
     TCGv_i32 temp = tcg_temp_new_i32();
+    gen_check_mem_trap(ctx, r2, con);
     tcg_gen_addi_i32(temp, r2, con);
-    tcg_gen_qemu_st_i32(r1, temp, ctx->mem_idx, mop);
+    gen_mpu_st_i32(ctx, r1, temp, mop);
 }
 
 static void gen_st_2regs_64(DisasContext *ctx, TCGv_i32 rh, TCGv_i32 rl,
@@ -232,7 +529,9 @@ static void gen_st_2regs_64(DisasContext *ctx, TCGv_i32 rh, TCGv_i32 rl,
     TCGv_i64 temp = tcg_temp_new_i64();
 
     tcg_gen_concat_i32_i64(temp, rl, rh);
-    tcg_gen_qemu_st_i64(temp, address, ctx->mem_idx, MO_LEUQ);
+    gen_data_check(ctx, address, 8, is_address_reg(rh) ? 4 : 2,
+                   TRICORE_MPU_WRITE);
+    gen_mpu_st_i64(ctx, temp, address, MO_LEUQ);
 }
 
 static void gen_offset_st_2regs(DisasContext *ctx,
@@ -241,7 +540,24 @@ static void gen_offset_st_2regs(DisasContext *ctx,
 {
     TCGv_i32 temp = tcg_temp_new_i32();
     tcg_gen_addi_i32(temp, base, con);
+    gen_check_ea_segment(ctx, base, temp);
     gen_st_2regs_64(ctx, rh, rl, temp);
+}
+
+/* Keep the complete quadword and original address until the store succeeds. */
+static void gen_st_quad(DisasContext *ctx, unsigned reg, TCGv_i32 base,
+                        int offset)
+{
+    TCGv_i32 address = tcg_temp_new_i32();
+    TCGv_i64 lower = tcg_temp_new_i64();
+    TCGv_i64 upper = tcg_temp_new_i64();
+
+    gen_check_mem_trap(ctx, base, offset);
+    tcg_gen_addi_i32(address, base, offset);
+    gen_data_check(ctx, address, 16, 4, TRICORE_MPU_WRITE);
+    tcg_gen_concat_i32_i64(lower, cpu_gpr_d[reg], cpu_gpr_d[reg + 1]);
+    tcg_gen_concat_i32_i64(upper, cpu_gpr_d[reg + 2], cpu_gpr_d[reg + 3]);
+    gen_helper_st_dd(tcg_env, address, lower, upper);
 }
 
 static void gen_ld_2regs_64(DisasContext *ctx, TCGv_i32 rh, TCGv_i32 rl,
@@ -249,9 +565,57 @@ static void gen_ld_2regs_64(DisasContext *ctx, TCGv_i32 rh, TCGv_i32 rl,
 {
     TCGv_i64 temp = tcg_temp_new_i64();
 
-    tcg_gen_qemu_ld_i64(temp, address, ctx->mem_idx, MO_LEUQ);
+    /* TC4 firmware polls 64-bit peripheral counters with LD.D. Ending the
+     * icount block here lets an MMIO load execute at its first encounter,
+     * instead of unwinding and replaying the instruction on every poll.
+     * RAM loads retain the same checks, transfer and register writeback. */
+    if (has_feature(ctx, TRICORE_FEATURE_18) &&
+        (tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        translator_io_start(&ctx->base);
+    }
+    gen_data_check(ctx, address, 8, is_address_reg(rh) ? 4 : 2,
+                   TRICORE_MPU_READ);
+    gen_mpu_ld_i64(ctx, temp, address, MO_LEUQ);
     /* write back to two 32 bit regs */
     tcg_gen_extr_i64_i32(rl, rh, temp);
+}
+
+static void gen_addr_ld_postinc(DisasContext *ctx, unsigned dest,
+                                unsigned base, int offset, bool pair)
+{
+    TCGv_i32 updated = tcg_temp_new_i32();
+
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        /* TC1.8 writes original EA + offset, even if the load overwrites EA. */
+        tcg_gen_addi_i32(updated, cpu_gpr_a[base], offset);
+    }
+    if (pair) {
+        gen_ld_2regs_64(ctx, cpu_gpr_a[dest + 1], cpu_gpr_a[dest],
+                        cpu_gpr_a[base]);
+    } else {
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[dest], cpu_gpr_a[base], MO_LEUL);
+    }
+    if (!has_feature(ctx, TRICORE_FEATURE_18)) {
+        tcg_gen_addi_i32(updated, cpu_gpr_a[base], offset);
+    }
+    tcg_gen_mov_i32(cpu_gpr_a[base], updated);
+}
+
+static void gen_addr_ld_bitreverse(DisasContext *ctx, unsigned dest,
+                                   unsigned base, TCGv_i32 address, bool pair)
+{
+    TCGv_i32 packed = cpu_gpr_a[base + 1];
+
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        packed = tcg_temp_new_i32();
+        tcg_gen_mov_i32(packed, cpu_gpr_a[base + 1]);
+    }
+    if (pair) {
+        gen_ld_2regs_64(ctx, cpu_gpr_a[dest + 1], cpu_gpr_a[dest], address);
+    } else {
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[dest], address, MO_LEUL);
+    }
+    gen_helper_br_update(cpu_gpr_a[base + 1], packed);
 }
 
 static void gen_offset_ld_2regs(DisasContext *ctx,
@@ -259,45 +623,92 @@ static void gen_offset_ld_2regs(DisasContext *ctx,
                                 TCGv_i32 base, int16_t con)
 {
     TCGv_i32 temp = tcg_temp_new_i32();
+    gen_check_mem_trap(ctx, base, con);
     tcg_gen_addi_i32(temp, base, con);
     gen_ld_2regs_64(ctx, rh, rl, temp);
+}
+
+static void gen_ld_quad(DisasContext *ctx, unsigned reg, TCGv_i32 base,
+                        int offset)
+{
+    TCGv_i32 address = tcg_temp_new_i32();
+    TCGv_i32 upper_address = tcg_temp_new_i32();
+    TCGv_i64 lower = tcg_temp_new_i64();
+    TCGv_i64 upper = tcg_temp_new_i64();
+
+    gen_check_mem_trap(ctx, base, offset);
+    tcg_gen_addi_i32(address, base, offset);
+    gen_data_check(ctx, address, 16, 4, TRICORE_MPU_READ);
+    tcg_gen_addi_i32(upper_address, address, 8);
+    gen_mpu_ld_i64(ctx, lower, address, MO_LEUQ);
+    gen_mpu_ld_i64(ctx, upper, upper_address, MO_LEUQ);
+    /* A fault in either read must leave the entire Q register unchanged. */
+    tcg_gen_extr_i64_i32(cpu_gpr_d[reg], cpu_gpr_d[reg + 1], lower);
+    tcg_gen_extr_i64_i32(cpu_gpr_d[reg + 2], cpu_gpr_d[reg + 3], upper);
 }
 
 static void gen_st_preincr(DisasContext *ctx, TCGv_i32 r1, TCGv_i32 r2,
                            int16_t off, MemOp mop)
 {
     TCGv_i32 temp = tcg_temp_new_i32();
+    gen_check_mem_trap(ctx, r2, off);
     tcg_gen_addi_i32(temp, r2, off);
-    tcg_gen_qemu_st_i32(r1, temp, ctx->mem_idx, mop);
+    gen_mpu_st_i32(ctx, r1, temp, mop);
     tcg_gen_mov_i32(r2, temp);
 }
 
 static void gen_ld_preincr(DisasContext *ctx, TCGv_i32 r1, TCGv_i32 r2,
                            int16_t off, MemOp mop)
 {
+    gen_check_mem_trap(ctx, r2, off);
     TCGv_i32 temp = tcg_temp_new_i32();
     tcg_gen_addi_i32(temp, r2, off);
-    tcg_gen_qemu_ld_i32(r1, temp, ctx->mem_idx, mop);
+    gen_mpu_ld_i32(ctx, r1, temp, mop);
     tcg_gen_mov_i32(r2, temp);
 }
 
-/* M(EA, word) = (M(EA, word) & ~E[a][63:32]) | (E[a][31:0] & E[a][63:32]); */
+/* A masked update is one bus transaction, including against another core.
+ * Preserve the original source pair until the compare/exchange succeeds.
+ * TCG handles the exclusive fallback for MMIO and non-native atomics. */
+static void gen_masked_atomic(DisasContext *ctx, int reg, TCGv_i32 ea,
+                              bool return_old)
+{
+    TCGv_i32 old = tcg_temp_new_i32();
+    TCGv_i32 expected = tcg_temp_new_i32();
+    TCGv_i32 replacement = tcg_temp_new_i32();
+    TCGv_i32 bits = tcg_temp_new_i32();
+    TCGLabel *retry = gen_new_label();
+
+    CHECK_REG_PAIR(reg);
+    gen_data_check(ctx, ea, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
+    tcg_gen_and_i32(bits, cpu_gpr_d[reg], cpu_gpr_d[reg + 1]);
+    if (tb_cflags(ctx->base.tb) & CF_PARALLEL) {
+        /* Start with a speculative comparison, without an ordinary load.
+         * An MMIO address must exit to exclusive execution before its first
+         * read: reading here could consume a FIFO item twice on replay. */
+        tcg_gen_movi_i32(old, 0);
+        gen_set_label(retry);
+        tcg_gen_mov_i32(expected, old);
+        tcg_gen_andc_i32(replacement, old, cpu_gpr_d[reg + 1]);
+        tcg_gen_or_i32(replacement, replacement, bits);
+        tcg_gen_atomic_cmpxchg_i32(old, ea, expected, replacement,
+                                   ctx->mem_idx, MO_LEUL | MO_ALIGN_4);
+        tcg_gen_brcond_i32(TCG_COND_NE, old, expected, retry);
+    } else {
+        tcg_gen_qemu_ld_i32(old, ea, ctx->mem_idx, MO_LEUL | MO_ALIGN_4);
+        tcg_gen_andc_i32(replacement, old, cpu_gpr_d[reg + 1]);
+        tcg_gen_or_i32(replacement, replacement, bits);
+        tcg_gen_qemu_st_i32(replacement, ea, ctx->mem_idx,
+                            MO_LEUL | MO_ALIGN_4);
+    }
+    if (return_old) {
+        tcg_gen_mov_i32(cpu_gpr_d[reg], old);
+    }
+}
+
 static void gen_ldmst(DisasContext *ctx, int ereg, TCGv_i32 ea)
 {
-    TCGv_i32 temp = tcg_temp_new_i32();
-    TCGv_i32 temp2 = tcg_temp_new_i32();
-
-    CHECK_REG_PAIR(ereg);
-    /* temp = (M(EA, word) */
-    tcg_gen_qemu_ld_i32(temp, ea, ctx->mem_idx, MO_LEUL);
-    /* temp = temp & ~E[a][63:32]) */
-    tcg_gen_andc_i32(temp, temp, cpu_gpr_d[ereg + 1]);
-    /* temp2 = (E[a][31:0] & E[a][63:32]); */
-    tcg_gen_and_i32(temp2, cpu_gpr_d[ereg], cpu_gpr_d[ereg + 1]);
-    /* temp = temp | temp2; */
-    tcg_gen_or_i32(temp, temp, temp2);
-    /* M(EA, word) = temp; */
-    tcg_gen_qemu_st_i32(temp, ea, ctx->mem_idx, MO_LEUL);
+    gen_masked_atomic(ctx, ereg, ea, false);
 }
 
 /* tmp = M(EA, word);
@@ -305,37 +716,23 @@ static void gen_ldmst(DisasContext *ctx, int ereg, TCGv_i32 ea)
    D[a] = tmp[31:0];*/
 static void gen_swap(DisasContext *ctx, int reg, TCGv_i32 ea)
 {
-    TCGv_i32 temp = tcg_temp_new_i32();
-
-    tcg_gen_qemu_ld_i32(temp, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_qemu_st_i32(cpu_gpr_d[reg], ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_mov_i32(cpu_gpr_d[reg], temp);
+    gen_data_check(ctx, ea, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
+    tcg_gen_atomic_xchg_i32(cpu_gpr_d[reg], ea, cpu_gpr_d[reg],
+                            ctx->mem_idx, MO_LEUL | MO_ALIGN_4);
 }
 
 static void gen_cmpswap(DisasContext *ctx, int reg, TCGv_i32 ea)
 {
-    TCGv_i32 temp = tcg_temp_new_i32();
-    TCGv_i32 temp2 = tcg_temp_new_i32();
     CHECK_REG_PAIR(reg);
-    tcg_gen_qemu_ld_i32(temp, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_movcond_i32(TCG_COND_EQ, temp2, cpu_gpr_d[reg + 1], temp,
-                       cpu_gpr_d[reg], temp);
-    tcg_gen_qemu_st_i32(temp2, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_mov_i32(cpu_gpr_d[reg], temp);
+    gen_data_check(ctx, ea, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
+    tcg_gen_atomic_cmpxchg_i32(cpu_gpr_d[reg], ea, cpu_gpr_d[reg + 1],
+                               cpu_gpr_d[reg], ctx->mem_idx,
+                               MO_LEUL | MO_ALIGN_4);
 }
 
 static void gen_swapmsk(DisasContext *ctx, int reg, TCGv_i32 ea)
 {
-    TCGv_i32 temp = tcg_temp_new_i32();
-    TCGv_i32 temp2 = tcg_temp_new_i32();
-    TCGv_i32 temp3 = tcg_temp_new_i32();
-    CHECK_REG_PAIR(reg);
-    tcg_gen_qemu_ld_i32(temp, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_and_i32(temp2, cpu_gpr_d[reg], cpu_gpr_d[reg + 1]);
-    tcg_gen_andc_i32(temp3, temp, cpu_gpr_d[reg + 1]);
-    tcg_gen_or_i32(temp2, temp2, temp3);
-    tcg_gen_qemu_st_i32(temp2, ea, ctx->mem_idx, MO_LEUL);
-    tcg_gen_mov_i32(cpu_gpr_d[reg], temp);
+    gen_masked_atomic(ctx, reg, ea, true);
 }
 
 /* We generate loads and store to core special function register (csfr) through
@@ -352,9 +749,43 @@ static void gen_swapmsk(DisasContext *ctx, int reg, TCGv_i32 ea)
 #define E(ADDRESS, REG, FEATURE) R(ADDRESS, REG, FEATURE)
 static void gen_mfcr(DisasContext *ctx, TCGv_i32 ret, int32_t offset)
 {
+    if (has_feature(ctx, TRICORE_FEATURE_18) &&
+        ((offset & 3) || (offset >= 0xff00 && offset < 0xff40) ||
+         (offset >= 0xff80 && offset < 0xffc0))) {
+        generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD);
+        return;
+    }
+    if (has_feature(ctx, TRICORE_FEATURE_18) && tricore_mpu_is_csfr(offset)) {
+        gen_helper_mpu_read(ret, tcg_env, tcg_constant_i32(offset));
+        return;
+    }
+    if (has_feature(ctx, TRICORE_FEATURE_18) && tricore_tps_is_csfr(offset)) {
+        translator_io_start(&ctx->base);
+        gen_helper_tps_read(ret, tcg_env, tcg_constant_i32(offset));
+        ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+        return;
+    }
     /* since we're caching PSW make this a special case */
     if (offset == 0xfe04) {
         gen_helper_psw_read(ret, tcg_env);
+    } else if (offset == 0xfe2c) {
+        gen_helper_icr_read(ret, tcg_env);
+    } else if (offset == 0xfe00) {
+        tcg_gen_mov_i32(ret, cpu_PCXI);
+    } else if (offset == 0xfe1c && has_feature(ctx, TRICORE_FEATURE_18)) {
+        /* Without virtualization CORE_ID.VMN reads as VM1, not VM0. */
+        tcg_gen_ld_i32(ret, tcg_env, offsetof(CPUTriCoreState, CORE_ID));
+        tcg_gen_andi_i32(ret, ret, 7);
+        tcg_gen_ori_i32(ret, ret, 1 << 8);
+    } else if (offset == 0x8108 && has_feature(ctx, TRICORE_FEATURE_18)) {
+        tcg_gen_movi_i32(ret, 0xc000); /* PMA2: segments E/F are peripherals. */
+    } else if (offset == 0xfe60 && has_feature(ctx, TRICORE_FEATURE_18)) {
+        /* A core executing MFCR has already left boot halt. */
+        tcg_gen_movi_i32(ret, 0);
+    } else if (offset == 0xfe50 && has_feature(ctx, TRICORE_FEATURE_18)) {
+        /* CUS_ID is read-only. TC4Z uses the contiguous CPU0..CPU5 IDs. */
+        tcg_gen_ld_i32(ret, tcg_env, offsetof(CPUTriCoreState, CORE_ID));
+        tcg_gen_andi_i32(ret, ret, 7);
     } else {
         switch (offset) {
 #include "csfr.h.inc"
@@ -373,18 +804,94 @@ static void gen_mfcr(DisasContext *ctx, TCGv_i32 ret, int32_t offset)
             tcg_gen_st_i32(r1, tcg_env, offsetof(CPUTriCoreState, REG)); \
         }                                                                \
         break;
-/* Endinit protected registers
-   TODO: Since the endinit bit is in a register of a not yet implemented
-         watchdog device, we handle endinit protected registers like
-         all-access registers for now. */
+/* TC1.8 CPU-local PROT is checked separately before CSFR writes.
+ * TC1.3/1.6 watchdog ENDINIT remains unmodeled. */
 #define E(ADDRESS, REG, FEATURE) A(ADDRESS, REG, FEATURE)
 static void gen_mtcr(DisasContext *ctx, TCGv_i32 r1, int32_t offset)
 {
     if (ctx->priv == TRICORE_PRIV_SM) {
+        if (has_feature(ctx, TRICORE_FEATURE_18) &&
+            ((offset & 3) || (offset >= 0xff00 && offset < 0xff40) ||
+             (offset >= 0xff80 && offset < 0xffc0))) {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD);
+            return;
+        }
+        if (has_feature(ctx, TRICORE_FEATURE_18) &&
+            tricore_csfr_prot_index(offset) >= 0) {
+            gen_helper_csfr_prot_check(tcg_env, tcg_constant_i32(offset));
+        }
+        if (has_feature(ctx, TRICORE_FEATURE_18) &&
+            tricore_mpu_is_csfr(offset)) {
+            gen_helper_mpu_write(tcg_env, tcg_constant_i32(offset), r1);
+            ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+            return;
+        }
+        if (offset == 0xfe60 && has_feature(ctx, TRICORE_FEATURE_18)) {
+            /* BHALT=0 is already clear; writing BHALT=1 is ignored. */
+            return;
+        }
         /* since we're caching PSW make this a special case */
-        if (offset == 0xfe04) {
+        if (has_feature(ctx, TRICORE_FEATURE_18) &&
+            tricore_fault_is_csfr(offset)) {
+            gen_helper_fault_write(tcg_env, tcg_constant_i32(offset));
+        } else if (has_feature(ctx, TRICORE_FEATURE_18) &&
+                   tricore_integrity_is_csfr(offset)) {
+            gen_helper_integrity_write(tcg_env, tcg_constant_i32(offset), r1);
+        } else if (has_feature(ctx, TRICORE_FEATURE_18) &&
+                   tricore_tps_is_csfr(offset)) {
+            translator_io_start(&ctx->base);
+            gen_helper_tps_write(tcg_env, tcg_constant_i32(offset), r1);
+            ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+        } else if (offset == 0xfe04) {
             gen_helper_psw_write(tcg_env, r1);
             ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+        } else if (offset == 0xfe2c) {
+            if (has_feature(ctx, TRICORE_FEATURE_18)) {
+                TCGv_i32 writable = tcg_temp_new_i32();
+
+                /*
+                 * PIPN is read-only and reflects the interrupt router.
+                 * Restoring a saved ICR must not lose an IRQ that arrived
+                 * while IE/CCPN masked it, or reinstate a stale priority.
+                 */
+                tcg_gen_andi_i32(writable, r1,
+                                 MASK_ICR_CCPN | R_ICR_IE_161_MASK);
+                tcg_gen_andi_i32(cpu_ICR, cpu_ICR, MASK_ICR_PIPN);
+                tcg_gen_or_i32(cpu_ICR, cpu_ICR, writable);
+                ctx->base.is_jmp = DISAS_IRQ_CHECK;
+            } else {
+                tcg_gen_mov_i32(cpu_ICR, r1);
+            }
+        } else if (offset == 0xfe00) {
+            tcg_gen_mov_i32(cpu_PCXI, r1);
+        } else if (offset == 0xfe14 && has_feature(ctx, TRICORE_FEATURE_18)) {
+            translator_io_start(&ctx->base);
+            gen_helper_corecon_write(tcg_env, r1);
+            ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+        } else if (offset == 0xfe34 && has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i32 tmp = tcg_temp_new_i32();
+
+            tcg_gen_andi_i32(tmp, r1, 7);
+            tcg_gen_st_i32(tmp, tcg_env, offsetof(CPUTriCoreState, PPRS));
+        } else if (offset == 0x9400 && has_feature(ctx, TRICORE_FEATURE_18)) {
+            translator_io_start(&ctx->base);
+            gen_helper_compat_write(tcg_env, r1);
+            ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+        } else if (has_feature(ctx, TRICORE_FEATURE_18) &&
+                   (offset == 0x8100 || offset == 0x8104 || offset == 0x900c)) {
+            TCGv_i32 tmp = tcg_temp_new_i32();
+            size_t field = offset == 0x8100 ? offsetof(CPUTriCoreState, PMA0) :
+                           offset == 0x8104 ? offsetof(CPUTriCoreState, PMA1) :
+                                              offsetof(CPUTriCoreState, SMACON);
+
+            tcg_gen_andi_i32(tmp, r1,
+                            tricore_protected_csfr_value(offset, ~0U));
+            tcg_gen_st_i32(tmp, tcg_env, field);
+        } else if (offset == 0x9204) {
+            TCGv_i32 tmp = tcg_temp_new_i32();
+            tcg_gen_andi_i32(tmp, r1, ~1u);
+            tcg_gen_st_i32(tmp, tcg_env,
+                           offsetof(CPUTriCoreState, PCON1));
         } else {
             switch (offset) {
 #include "csfr.h.inc"
@@ -392,6 +899,119 @@ static void gen_mtcr(DisasContext *ctx, TCGv_i32 r1, int32_t offset)
         }
     } else {
         generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
+    }
+}
+
+/*mtdcr and mfdcr */
+
+// TODO alignment,hvcall
+/* We generate loads and store to core special function register (csfr) through
+   the function gen_mfcr and gen_mtcr. To handle access permissions, we use 3
+   makros R, A and E, which allow read-only, all and endinit protected access.
+   These makros also specify in which ISA version the csfr was introduced. */
+#undef R
+#undef A
+#undef E
+#define R(ADDRESS, REG, FEATURE)                                         \
+    case ADDRESS:                                                        \
+        if (has_feature(ctx, FEATURE)) {                                 \
+            tcg_gen_ld_i32(ret, tcg_env, offsetof(CPUTriCoreState, REG)); \
+        }                                                                \
+        break;
+#define A(ADDRESS, REG, FEATURE) R(ADDRESS, REG, FEATURE)
+#define E(ADDRESS, REG, FEATURE) R(ADDRESS, REG, FEATURE)
+static void gen_mfdcr(DisasContext *ctx, TCGv_i32 retl, TCGv_i32 reth,
+                             int32_t offset)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        if (offset & 7) {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD);
+            return;
+        }
+        gen_mfcr(ctx, retl, offset);
+        gen_mfcr(ctx, reth, offset + 4);
+        return;
+    }
+    TCGv_i32 ret = tcg_temp_new_i32();
+    /* since we're caching PSW make this a special case */
+    if (offset == 0xfe04) {
+        gen_helper_psw_read(retl, tcg_env);
+    } else {
+        switch (offset) {
+#include "csfr.h.inc"
+        }
+        tcg_gen_mov_i32(retl, ret);
+    }
+    if ((offset + 0x04) == 0xfe04) {
+        gen_helper_psw_read(reth, tcg_env);
+    } else {
+        switch (offset + 0x04) {
+#include "csfr.h.inc"
+        }
+        tcg_gen_mov_i32(reth, ret);
+    }
+}
+#undef R
+#undef A
+#undef E
+
+// TODO
+#define R(ADDRESS, REG, FEATURE) /* don't gen writes to read-only reg, \
+                                    since no execption occurs */
+#define A(ADDRESS, REG, FEATURE)                                        \
+    R(ADDRESS, REG, FEATURE)                                            \
+    case ADDRESS:                                                       \
+        if (has_feature(ctx, FEATURE)) {                                \
+            tcg_gen_st_i32(r1, tcg_env, offsetof(CPUTriCoreState, REG)); \
+        }                                                               \
+        break;
+/* TC1.8 CPU-local PROT is checked separately before CSFR writes.
+ * TC1.3/1.6 watchdog ENDINIT remains unmodeled. */
+#define E(ADDRESS, REG, FEATURE) A(ADDRESS, REG, FEATURE)
+static void gen_mtdcr(DisasContext *ctx, TCGv_i32 r1l, TCGv_i32 r1h,
+                             int32_t offset)
+{
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        if (ctx->priv != TRICORE_PRIV_SM) {
+            generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
+            return;
+        }
+        if (offset & 7) {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD);
+            return;
+        }
+        /* Validate both targets before either half has a side effect. */
+        if (tricore_csfr_prot_index(offset) >= 0) {
+            gen_helper_csfr_prot_check(tcg_env, tcg_constant_i32(offset));
+        }
+        if (tricore_csfr_prot_index(offset + 4) >= 0) {
+            gen_helper_csfr_prot_check(tcg_env, tcg_constant_i32(offset + 4));
+        }
+        gen_mtcr(ctx, r1l, offset);
+        gen_mtcr(ctx, r1h, offset + 4);
+        return;
+    }
+    TCGv_i32 r1 = tcg_temp_new_i32();
+    if ((ctx->hflags & TRICORE_HFLAG_KUU) == TRICORE_HFLAG_SM) {
+        /* since we're caching PSW make this a special case */
+        if (offset == 0xfe04) {
+            gen_helper_psw_write(tcg_env, r1l);
+        } else {
+            tcg_gen_mov_i32(r1, r1l);
+            switch (offset) {
+#include "csfr.h.inc"
+            }
+        }
+        if ((offset + 0x04) == 0xfe04) {
+            gen_helper_psw_write(tcg_env, r1h);
+        } else {
+            tcg_gen_mov_i32(r1, r1h);
+            switch (offset + 0x04) {
+#include "csfr.h.inc"
+            }
+        }
+    } else {
+        /* generate privilege trap */
     }
 }
 
@@ -2844,11 +3464,6 @@ static void gen_calc_usb_mulr_h(TCGv_i32 arg)
 
 /* helpers for generating program flow micro-ops */
 
-static void gen_save_pc(vaddr pc)
-{
-    tcg_gen_movi_i32(cpu_PC, pc);
-}
-
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_index, vaddr dest)
 {
     if (translator_use_goto_tb(&ctx->base, dest)) {
@@ -2859,16 +3474,6 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_index, vaddr dest)
         gen_save_pc(dest);
         tcg_gen_lookup_and_goto_ptr();
     }
-    ctx->base.is_jmp = DISAS_NORETURN;
-}
-
-static void generate_trap(DisasContext *ctx, int class, int tin)
-{
-    TCGv_i32 classtemp = tcg_constant_i32(class);
-    TCGv_i32 tintemp = tcg_constant_i32(tin);
-
-    gen_save_pc(ctx->base.pc_next);
-    gen_helper_raise_exception_sync(tcg_env, classtemp, tintemp);
     ctx->base.is_jmp = DISAS_NORETURN;
 }
 
@@ -2895,6 +3500,8 @@ static void gen_loop(DisasContext *ctx, int r1, int32_t offset)
 {
     TCGLabel *l1 = gen_new_label();
 
+    gen_check_global_write(ctx, r1);
+
     tcg_gen_subi_i32(cpu_gpr_a[r1], cpu_gpr_a[r1], 1);
     tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_gpr_a[r1], -1, l1);
     gen_goto_tb(ctx, 1, ctx->base.pc_next + offset);
@@ -2907,7 +3514,7 @@ static void gen_fcall_save_ctx(DisasContext *ctx)
     TCGv_i32 temp = tcg_temp_new_i32();
 
     tcg_gen_addi_i32(temp, cpu_gpr_a[10], -4);
-    tcg_gen_qemu_st_i32(cpu_gpr_a[11], temp, ctx->mem_idx, MO_LESL);
+    gen_mpu_st_i32(ctx, cpu_gpr_a[11], temp, MO_LESL);
     tcg_gen_movi_i32(cpu_gpr_a[11], ctx->pc_succ_insn);
     tcg_gen_mov_i32(cpu_gpr_a[10], temp);
 }
@@ -2917,10 +3524,10 @@ static void gen_fret(DisasContext *ctx)
     TCGv_i32 temp = tcg_temp_new_i32();
 
     tcg_gen_andi_i32(temp, cpu_gpr_a[11], ~0x1);
-    tcg_gen_qemu_ld_i32(cpu_gpr_a[11], cpu_gpr_a[10], ctx->mem_idx, MO_LESL);
+    gen_mpu_ld_i32(ctx, cpu_gpr_a[11], cpu_gpr_a[10], MO_LESL);
     tcg_gen_addi_i32(cpu_gpr_a[10], cpu_gpr_a[10], 4);
     tcg_gen_mov_i32(cpu_PC, temp);
-    ctx->base.is_jmp = DISAS_EXIT;
+    ctx->base.is_jmp = DISAS_JUMP;
 }
 
 static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
@@ -2933,11 +3540,22 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
 /* SB-format jumps */
     case OPC1_16_SB_J:
     case OPC1_32_B_J:
+        if (offset == 0 && getenv("TC4X_IDLE_HALT") &&
+            !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP) &&
+            (!(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) ||
+             getenv("TC4X_IDLE_ICOUNT")) &&
+            !ctx->base.plugin_enabled) {
+            gen_save_pc(ctx->base.pc_next);
+            gen_helper_idle_halt(tcg_env);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            break;
+        }
         gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
         break;
     case OPC1_32_B_CALL:
     case OPC1_16_SB_CALL:
-        gen_helper_1arg(call, ctx->pc_succ_insn);
+        gen_helper_call(tcg_env, tcg_constant_i32(ctx->pc_succ_insn),
+                         tcg_constant_i32(ctx->base.pc_next + offset * 2));
         gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
         break;
     case OPC1_16_SB_JZ:
@@ -3019,16 +3637,21 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
 /* SR-format jumps */
     case OPC1_16_SR_JI:
         tcg_gen_andi_i32(cpu_PC, cpu_gpr_a[r1], 0xfffffffe);
-        ctx->base.is_jmp = DISAS_EXIT;
+        ctx->base.is_jmp = DISAS_JUMP;
         break;
     case OPC2_32_SYS_RET:
     case OPC2_16_SR_RET:
+        if (tc4x_timeline_ret_pc(ctx->base.pc_next)) {
+            gen_helper_tc4x_timeline_ret(
+                tcg_env, tcg_constant_i32(ctx->base.pc_next));
+        }
         gen_helper_ret(tcg_env);
-        ctx->base.is_jmp = DISAS_EXIT;
+        ctx->base.is_jmp = DISAS_JUMP;
         break;
 /* B-format */
     case OPC1_32_B_CALLA:
-        gen_helper_1arg(call, ctx->pc_succ_insn);
+        gen_helper_call(tcg_env, tcg_constant_i32(ctx->pc_succ_insn),
+                         tcg_constant_i32(EA_B_ABSOLUT(offset)));
         gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
         break;
     case OPC1_32_B_FCALL:
@@ -3178,6 +3801,17 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
     }
 }
 
+static void gen_debug(DisasContext *ctx)
+{
+  if (semihosting_enabled(false))
+  {
+     gen_helper_1arg(debug_semihost, ctx->base.pc_next);
+  }
+  else{
+    /* do nothing */
+    qemu_log("IFX Log Info: do nothing\n");
+  }
+}
 
 /*
  * Functions for decoding instructions
@@ -3203,6 +3837,7 @@ static void decode_src_opc(DisasContext *ctx, int op1)
         gen_addi_d(cpu_gpr_d[15], cpu_gpr_d[r1], const4);
         break;
     case OPC1_16_SRC_ADD_A:
+        gen_check_global_write(ctx, r1);
         tcg_gen_addi_i32(cpu_gpr_a[r1], cpu_gpr_a[r1], const4);
         break;
     case OPC1_16_SRC_CADD:
@@ -3237,6 +3872,7 @@ static void decode_src_opc(DisasContext *ctx, int op1)
         tcg_gen_movi_i32(cpu_gpr_d[r1], const4);
         break;
     case OPC1_16_SRC_MOV_A:
+        gen_check_global_write(ctx, r1);
         const4 = MASK_OP_SRC_CONST4(ctx->opcode);
         tcg_gen_movi_i32(cpu_gpr_a[r1], const4);
         break;
@@ -3279,6 +3915,7 @@ static void decode_srr_opc(DisasContext *ctx, int op1)
         gen_add_d(cpu_gpr_d[15], cpu_gpr_d[r1], cpu_gpr_d[r2]);
         break;
     case OPC1_16_SRR_ADD_A:
+        gen_check_global_write(ctx, r1);
         tcg_gen_add_i32(cpu_gpr_a[r1], cpu_gpr_a[r1], cpu_gpr_a[r2]);
         break;
     case OPC1_16_SRR_ADDS:
@@ -3309,9 +3946,11 @@ static void decode_srr_opc(DisasContext *ctx, int op1)
         tcg_gen_mov_i32(cpu_gpr_d[r1], cpu_gpr_d[r2]);
         break;
     case OPC1_16_SRR_MOV_A:
+        gen_check_global_write(ctx, r1);
         tcg_gen_mov_i32(cpu_gpr_a[r1], cpu_gpr_d[r2]);
         break;
     case OPC1_16_SRR_MOV_AA:
+        gen_check_global_write(ctx, r1);
         tcg_gen_mov_i32(cpu_gpr_a[r1], cpu_gpr_a[r2]);
         break;
     case OPC1_16_SRR_MOV_D:
@@ -3352,31 +3991,35 @@ static void decode_ssr_opc(DisasContext *ctx, int op1)
 
     switch (op1) {
     case OPC1_16_SSR_ST_A:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], MO_LEUL);
         break;
     case OPC1_16_SSR_ST_A_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], MO_LEUL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 4);
         break;
     case OPC1_16_SSR_ST_B:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_UB);
         break;
     case OPC1_16_SSR_ST_B_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 1);
         break;
     case OPC1_16_SSR_ST_H:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUW);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LEUW);
         break;
     case OPC1_16_SSR_ST_H_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LEUW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 2);
         break;
     case OPC1_16_SSR_ST_W:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LEUL);
         break;
     case OPC1_16_SSR_ST_W_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LEUL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 4);
         break;
     default:
@@ -3396,7 +4039,8 @@ static void decode_sc_opc(DisasContext *ctx, int op1)
         break;
     case OPC1_16_SC_BISR:
         if (ctx->priv == TRICORE_PRIV_SM) {
-            gen_helper_1arg(bisr, const16 & 0xff);
+            gen_helper_bisr(tcg_env, tcg_constant_i32(const16 & 0xff),
+                             tcg_constant_i32(ctx->pc_succ_insn));
         } else {
             generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
         }
@@ -3437,31 +4081,36 @@ static void decode_slr_opc(DisasContext *ctx, int op1)
     switch (op1) {
 /* SLR-format */
     case OPC1_16_SLR_LD_A:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_check_global_write(ctx, r1);
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], MO_LESL);
         break;
     case OPC1_16_SLR_LD_A_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 4);
+        gen_check_global_write(ctx, r2);
+        gen_check_global_write(ctx, r1);
+        gen_addr_ld_postinc(ctx, r1, r2, 4, false);
         break;
     case OPC1_16_SLR_LD_BU:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_UB);
         break;
     case OPC1_16_SLR_LD_BU_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_UB);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 1);
         break;
     case OPC1_16_SLR_LD_H:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESW);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LESW);
         break;
     case OPC1_16_SLR_LD_H_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESW);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LESW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 2);
         break;
     case OPC1_16_SLR_LD_W:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LESL);
         break;
     case OPC1_16_SLR_LD_W_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx, MO_LESL);
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], MO_LESL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], 4);
         break;
     default:
@@ -3511,6 +4160,7 @@ static void decode_sro_opc(DisasContext *ctx, int op1)
 static void decode_sr_system(DisasContext *ctx)
 {
     uint32_t op2;
+
     op2 = MASK_OP_SR_OP2(ctx->opcode);
 
     switch (op2) {
@@ -3525,6 +4175,7 @@ static void decode_sr_system(DisasContext *ctx)
         break;
     case OPC2_16_SR_DEBUG:
         /* raise EXCP_DEBUG */
+         gen_debug(ctx);
         break;
     case OPC2_16_SR_FRET:
         gen_fret(ctx);
@@ -3578,6 +4229,7 @@ static void decode_sr_accu(DisasContext *ctx)
 static void decode_16Bit_opc(DisasContext *ctx)
 {
     int op1;
+    int op2;
     int r1, r2;
     int32_t const16;
     int32_t address;
@@ -3647,6 +4299,7 @@ static void decode_16Bit_opc(DisasContext *ctx)
     case OPC1_16_SRRS_ADDSC_A:
         r2 = MASK_OP_SRRS_S2(ctx->opcode);
         r1 = MASK_OP_SRRS_S1D(ctx->opcode);
+        gen_check_global_write(ctx, r1);
         const16 = MASK_OP_SRRS_N(ctx->opcode);
         temp = tcg_temp_new_i32();
         tcg_gen_shli_i32(temp, cpu_gpr_d[15], const16);
@@ -3655,6 +4308,7 @@ static void decode_16Bit_opc(DisasContext *ctx)
 /* SLRO-format */
     case OPC1_16_SLRO_LD_A:
         r1 = MASK_OP_SLRO_D(ctx->opcode);
+        gen_check_global_write(ctx, r1);
         const16 = MASK_OP_SLRO_OFF4(ctx->opcode);
         gen_offset_ld(ctx, cpu_gpr_a[r1], cpu_gpr_a[15], const16 * 4, MO_LESL);
         break;
@@ -3794,8 +4448,39 @@ static void decode_16Bit_opc(DisasContext *ctx)
         decode_sr_accu(ctx);
         break;
     case OPC1_16_SR_JI:
-        r1 = MASK_OP_SR_S1D(ctx->opcode);
-        gen_compute_branch(ctx, op1, r1, 0, 0, 0);
+        {
+            r1  = MASK_OP_SR_S1D(ctx->opcode);
+            op2 = MASK_OP_SR_OP2(ctx->opcode);
+            switch (op2)
+            {
+                case 0:
+                    gen_compute_branch(ctx, op1, r1, op2, 0, 0);
+                    break;
+                case 1:
+                    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+                        gen_helper_call(tcg_env,
+                                        tcg_constant_i32(
+                                            ctx->pc_succ_insn),
+                                        cpu_gpr_a[r1]);
+                        if (constant_calli_enabled &&
+                            ctx->calli_stage == 2 &&
+                            ctx->calli_reg == r1) {
+                            gen_goto_tb(ctx, 0, ctx->calli_constant & ~1u);
+                        } else if (calli_lookup_enabled) {
+                            ctx->base.is_jmp = DISAS_JUMP;
+                        } else {
+                            tcg_gen_exit_tb(NULL, 0);
+                            ctx->base.is_jmp = DISAS_NORETURN;
+                        }
+                    } else {
+                        generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+                    }
+                    break;
+                default:
+                    generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+                    break;
+            }
+        }
         break;
     case OPC1_16_SR_NOT:
         r1 = MASK_OP_SR_S1D(ctx->opcode);
@@ -3826,7 +4511,8 @@ static void decode_abs_ldw(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_LD_A:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_check_global_write(ctx, r1);
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1], temp, MO_LESL);
         break;
     case OPC2_32_ABS_LD_D:
         CHECK_REG_PAIR(r1);
@@ -3834,10 +4520,12 @@ static void decode_abs_ldw(DisasContext *ctx)
         break;
     case OPC2_32_ABS_LD_DA:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r1 + 1);
+        gen_check_global_write(ctx, r1);
         gen_ld_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp);
         break;
     case OPC2_32_ABS_LD_W:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_LESL);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -3859,16 +4547,16 @@ static void decode_abs_ldb(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_LD_B:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_SB);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_SB);
         break;
     case OPC2_32_ABS_LD_BU:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_UB);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_UB);
         break;
     case OPC2_32_ABS_LD_H:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESW);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_LESW);
         break;
     case OPC2_32_ABS_LD_HU:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_LEUW);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -3941,7 +4629,7 @@ static void decode_abs_store(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_ST_A:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], temp, MO_LESL);
         break;
     case OPC2_32_ABS_ST_D:
         CHECK_REG_PAIR(r1);
@@ -3952,7 +4640,7 @@ static void decode_abs_store(DisasContext *ctx)
         gen_st_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp);
         break;
     case OPC2_32_ABS_ST_W:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LESL);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp, MO_LESL);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -3974,10 +4662,10 @@ static void decode_abs_storeb_h(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_ABS_ST_B:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_UB);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp, MO_UB);
         break;
     case OPC2_32_ABS_ST_H:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp, MO_LEUW);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4255,6 +4943,35 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
     off10 = MASK_OP_BO_OFF10_SEXT(ctx->opcode);
     op2 = MASK_OP_BO_OP2(ctx->opcode);
 
+    if (has_feature(ctx, TRICORE_FEATURE_18) &&
+        (op2 & 0xf) >= 0xa && op2 < 0x30) {
+        unsigned operation = op2 & 0xf;
+        unsigned mode = op2 >> 4;
+
+        /* CACHEA.I/CACHEI.I are supervisor-only; W/WI are not. */
+        if ((operation == 0xa || operation == 0xe) &&
+            ctx->priv != TRICORE_PRIV_SM) {
+            generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
+            return;
+        }
+        if (mode != 2) {
+            gen_check_global_write(ctx, r2);
+        }
+        temp = tcg_temp_new_i32();
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], mode ? off10 : 0);
+        tcg_gen_addi_i32(temp, cpu_gpr_a[r2], mode ? off10 : 0);
+        /*
+         * Caches are coherent in TCG, but tag operations still need write
+         * permission and a non-null effective address on TC1.8.
+         */
+        gen_data_check(ctx, temp, 1, 1, TRICORE_MPU_WRITE);
+        if (mode == 0) {
+            tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        } else if (mode == 1) {
+            tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
+        }
+        return;
+    }
     switch (op2) {
     case OPC2_32_BO_CACHEA_WI_SHORTOFF:
     case OPC2_32_BO_CACHEA_W_SHORTOFF:
@@ -4301,57 +5018,65 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], off10, MO_LESL);
         break;
     case OPC2_32_BO_ST_A_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2],
                            MO_LESL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_A_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_st_preincr(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], off10, MO_LESL);
         break;
     case OPC2_32_BO_ST_B_SHORTOFF:
         gen_offset_st(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_ST_B_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_UB);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_B_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_st_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_ST_D_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_st_2regs(ctx,
-                            cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2],
+        gen_offset_st_2regs(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2],
                             off10);
         break;
     case OPC2_32_BO_ST_D_POSTINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_st_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_D_PREINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
         gen_st_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], temp);
         tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_ST_DA_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_st_2regs(ctx,
-                            cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2],
+        gen_offset_st_2regs(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2],
                             off10);
         break;
     case OPC2_32_BO_ST_DA_POSTINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_st_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_DA_PREINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
         gen_st_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp);
         tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
@@ -4359,11 +5084,13 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_ST_H_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LEUW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_H_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_st_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_ST_Q_SHORTOFF:
@@ -4372,13 +5099,15 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, temp, cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_ST_Q_POSTINC:
+        gen_check_global_write(ctx, r2);
         temp = tcg_temp_new_i32();
         tcg_gen_shri_i32(temp, cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_i32(temp, cpu_gpr_a[r2], ctx->mem_idx,
+        gen_mpu_st_i32(ctx, temp, cpu_gpr_a[r2],
                            MO_LEUW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_Q_PREINC:
+        gen_check_global_write(ctx, r2);
         temp = tcg_temp_new_i32();
         tcg_gen_shri_i32(temp, cpu_gpr_d[r1], 16);
         gen_st_preincr(ctx, temp, cpu_gpr_a[r2], off10, MO_LEUW);
@@ -4387,13 +5116,44 @@ static void decode_bo_addrmode_post_pre_base(DisasContext *ctx)
         gen_offset_st(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_ST_W_POSTINC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LEUL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_ST_W_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_st_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUL);
         break;
+    case OPC2_32_BO_ST_DD_SHORTOFF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            CHECK_REG_QUAD(r1);
+            gen_st_quad(ctx, r1, cpu_gpr_a[r2], off10);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_BO_ST_DD_POSTINC:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            CHECK_REG_QUAD(r1);
+            gen_check_global_write(ctx, r2);
+            gen_st_quad(ctx, r1, cpu_gpr_a[r2], 0);
+            tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_BO_ST_DD_PREINC:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            CHECK_REG_QUAD(r1);
+            gen_check_global_write(ctx, r2);
+            gen_st_quad(ctx, r1, cpu_gpr_a[r2], off10);
+            tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
     }
@@ -4422,83 +5182,146 @@ static void decode_bo_addrmode_bitreverse_circular(DisasContext *ctx)
     case OPC2_32_BO_CACHEA_WI_BR:
     case OPC2_32_BO_CACHEA_W_BR:
     case OPC2_32_BO_CACHEA_I_BR:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            if (op2 == OPC2_32_BO_CACHEA_I_BR &&
+                ctx->priv != TRICORE_PRIV_SM) {
+                generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
+                break;
+            }
+            gen_check_global_write(ctx, r2 + 1);
+            gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+            gen_data_check(ctx, temp2, 1, 1, TRICORE_MPU_WRITE);
+        }
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_CACHEA_WI_CIRC:
     case OPC2_32_BO_CACHEA_W_CIRC:
     case OPC2_32_BO_CACHEA_I_CIRC:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            if (op2 == OPC2_32_BO_CACHEA_I_CIRC &&
+                ctx->priv != TRICORE_PRIV_SM) {
+                generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
+                break;
+            }
+            gen_check_global_write(ctx, r2 + 1);
+            gen_circ_check(ctx, r2, 1, 1, TRICORE_MPU_WRITE);
+            gen_data_check(ctx, temp2, 1, 1, TRICORE_MPU_WRITE);
+        }
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_A_BR:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], temp2, MO_LEUL);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_A_CIRC:
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_WRITE);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_B_BR:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_B_CIRC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 1, 1, TRICORE_MPU_WRITE);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_D_BR:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_st_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_D_CIRC:
         CHECK_REG_PAIR(r1);
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 8, 2, TRICORE_MPU_WRITE);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 8, off10,
+                           false, false);
+            break;
+        }
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         tcg_gen_shri_i32(temp2, cpu_gpr_a[r2 + 1], 16);
         tcg_gen_addi_i32(temp, temp, 4);
         tcg_gen_rem_i32(temp, temp, temp2);
         tcg_gen_add_i32(temp2, cpu_gpr_a[r2], temp);
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1 + 1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1 + 1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_DA_BR:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_st_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_DA_CIRC:
         CHECK_REG_PAIR(r1);
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 8, 4, TRICORE_MPU_WRITE);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 8, off10,
+                           true, false);
+            break;
+        }
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1], temp2, MO_LEUL);
         tcg_gen_shri_i32(temp2, cpu_gpr_a[r2 + 1], 16);
         tcg_gen_addi_i32(temp, temp, 4);
         tcg_gen_rem_i32(temp, temp, temp2);
         tcg_gen_add_i32(temp2, cpu_gpr_a[r2], temp);
-        tcg_gen_qemu_st_i32(cpu_gpr_a[r1 + 1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_mpu_st_i32(ctx, cpu_gpr_a[r1 + 1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_H_BR:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_H_CIRC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 2, 2, TRICORE_MPU_WRITE);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_Q_BR:
+        gen_check_global_write(ctx, r2 + 1);
         tcg_gen_shri_i32(temp, cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_i32(temp, temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_st_i32(ctx, temp, temp2, MO_LEUW);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_Q_CIRC:
+        gen_check_global_write(ctx, r2 + 1);
         tcg_gen_shri_i32(temp, cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_i32(temp, temp2, ctx->mem_idx, MO_LEUW);
+        gen_circ_check(ctx, r2, 2, 2, TRICORE_MPU_WRITE);
+        gen_mpu_st_i32(ctx, temp, temp2, MO_LEUW);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_ST_W_BR:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_ST_W_CIRC:
-        tcg_gen_qemu_st_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 2, TRICORE_MPU_WRITE);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 4, off10,
+                           false, false);
+            break;
+        }
+        gen_mpu_st_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     default:
@@ -4520,71 +5343,87 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LD_A_SHORTOFF:
+        gen_check_global_write(ctx, r1);
         gen_offset_ld(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_LD_A_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], ctx->mem_idx,
-                           MO_LEUL);
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        gen_check_global_write(ctx, r2);
+        gen_check_global_write(ctx, r1);
+        gen_addr_ld_postinc(ctx, r1, r2, off10, false);
         break;
     case OPC2_32_BO_LD_A_PREINC:
+        gen_check_global_write(ctx, r1);
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_a[r1], cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_LD_B_SHORTOFF:
         gen_offset_ld(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_SB);
         break;
     case OPC2_32_BO_LD_B_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_SB);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_B_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_SB);
         break;
     case OPC2_32_BO_LD_BU_SHORTOFF:
         gen_offset_ld(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_LD_BU_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_UB);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_BU_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_UB);
         break;
     case OPC2_32_BO_LD_D_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_ld_2regs(ctx,
-                            cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2],
+        gen_offset_ld_2regs(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2],
                             off10);
         break;
     case OPC2_32_BO_LD_D_POSTINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_ld_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_D_PREINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
         gen_ld_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], temp);
         tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_LD_DA_SHORTOFF:
         CHECK_REG_PAIR(r1);
-        gen_offset_ld_2regs(ctx,
-                            cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2],
+        gen_check_global_write(ctx, r1 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_offset_ld_2regs(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2],
                             off10);
         break;
     case OPC2_32_BO_LD_DA_POSTINC:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], cpu_gpr_a[r2]);
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        gen_check_global_write(ctx, r2);
+        gen_check_global_write(ctx, r1 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_addr_ld_postinc(ctx, r1, r2, off10, true);
         break;
     case OPC2_32_BO_LD_DA_PREINC:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
+        gen_check_global_write(ctx, r1 + 1);
+        gen_check_global_write(ctx, r1);
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
         gen_ld_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp);
         tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
@@ -4592,22 +5431,26 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LESW);
         break;
     case OPC2_32_BO_LD_H_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LESW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_H_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LESW);
         break;
     case OPC2_32_BO_LD_HU_SHORTOFF:
         gen_offset_ld(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_LD_HU_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LEUW);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_HU_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUW);
         break;
     case OPC2_32_BO_LD_Q_SHORTOFF:
@@ -4615,12 +5458,14 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         break;
     case OPC2_32_BO_LD_Q_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LEUW);
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_Q_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUW);
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         break;
@@ -4628,12 +5473,34 @@ static void decode_bo_addrmode_ld_post_pre_base(DisasContext *ctx)
         gen_offset_ld(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUL);
         break;
     case OPC2_32_BO_LD_W_POSTINC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], cpu_gpr_a[r2], ctx->mem_idx,
+        gen_check_global_write(ctx, r2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2],
                            MO_LEUL);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LD_W_PREINC:
+        gen_check_global_write(ctx, r2);
         gen_ld_preincr(ctx, cpu_gpr_d[r1], cpu_gpr_a[r2], off10, MO_LEUL);
+        break;
+    case OPC2_32_BO_LD_DD_SHORTOFF:
+    case OPC2_32_BO_LD_DD_POSTINC:
+    case OPC2_32_BO_LD_DD_PREINC:
+        if (!has_feature(ctx, TRICORE_FEATURE_18)) {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+            break;
+        }
+        if (r1 & 3) {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_OPD);
+            break;
+        }
+        if (op2 != OPC2_32_BO_LD_DD_SHORTOFF) {
+            gen_check_global_write(ctx, r2);
+        }
+        gen_ld_quad(ctx, r1, cpu_gpr_a[r2],
+                    op2 == OPC2_32_BO_LD_DD_POSTINC ? 0 : off10);
+        if (op2 != OPC2_32_BO_LD_DD_SHORTOFF) {
+            tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4662,91 +5529,151 @@ static void decode_bo_addrmode_ld_bitreverse_circular(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LD_A_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
-        gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_addr_ld_bitreverse(ctx, r1, r2, temp2, false);
         break;
     case OPC2_32_BO_LD_A_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_READ);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 4, off10,
+                           true, true);
+            break;
+        }
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_B_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_SB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_SB);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_B_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_SB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 1, 1, TRICORE_MPU_READ);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_SB);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_BU_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_BU_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_UB);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 1, 1, TRICORE_MPU_READ);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_UB);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_D_BR:
         CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_ld_2regs_64(ctx, cpu_gpr_d[r1 + 1], cpu_gpr_d[r1], temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_D_CIRC:
         CHECK_REG_PAIR(r1);
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 8, 2, TRICORE_MPU_READ);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 8, off10,
+                           false, true);
+            break;
+        }
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         tcg_gen_shri_i32(temp2, cpu_gpr_a[r2 + 1], 16);
         tcg_gen_addi_i32(temp, temp, 4);
         tcg_gen_rem_i32(temp, temp, temp2);
         tcg_gen_add_i32(temp2, cpu_gpr_a[r2], temp);
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1 + 1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1 + 1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_DA_BR:
         CHECK_REG_PAIR(r1);
-        gen_ld_2regs_64(ctx, cpu_gpr_a[r1 + 1], cpu_gpr_a[r1], temp2);
-        gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_global_write(ctx, r1 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_addr_ld_bitreverse(ctx, r1, r2, temp2, true);
         break;
     case OPC2_32_BO_LD_DA_CIRC:
         CHECK_REG_PAIR(r1);
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_global_write(ctx, r1);
+        gen_check_global_write(ctx, r1 + 1);
+        gen_circ_check(ctx, r2, 8, 4, TRICORE_MPU_READ);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 8, off10,
+                           true, true);
+            break;
+        }
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1], temp2, MO_LEUL);
         tcg_gen_shri_i32(temp2, cpu_gpr_a[r2 + 1], 16);
         tcg_gen_addi_i32(temp, temp, 4);
         tcg_gen_rem_i32(temp, temp, temp2);
         tcg_gen_add_i32(temp2, cpu_gpr_a[r2], temp);
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1 + 1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1 + 1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_H_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LESW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LESW);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_H_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LESW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 2, 2, TRICORE_MPU_READ);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LESW);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_HU_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_HU_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 2, 2, TRICORE_MPU_READ);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_Q_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_Q_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUW);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 2, 2, TRICORE_MPU_READ);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUW);
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_LD_W_BR:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LD_W_CIRC:
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp2, ctx->mem_idx, MO_LEUL);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 2, TRICORE_MPU_READ);
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_circ_ldst(ctx, r1, r2, 4, off10,
+                           false, true);
+            break;
+        }
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp2, MO_LEUL);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     default:
@@ -4772,71 +5699,124 @@ static void decode_bo_addrmode_stctx_post_pre_base(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LDLCX_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_helper_ldlcx(tcg_env, temp);
         break;
     case OPC2_32_BO_LDMST_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_ldmst(ctx, r1, temp);
         break;
     case OPC2_32_BO_LDMST_POSTINC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_ldmst(ctx, r1, cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_LDMST_PREINC:
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
-        gen_ldmst(ctx, r1, cpu_gpr_a[r2]);
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
+        tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_ldmst(ctx, r1, temp);
+        tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_LDUCX_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_helper_lducx(tcg_env, temp);
         break;
     case OPC2_32_BO_LEA_SHORTOFF:
+        gen_check_global_write(ctx, r1);
         tcg_gen_addi_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_STLCX_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_helper_stlcx(tcg_env, temp);
         break;
     case OPC2_32_BO_STUCX_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_helper_stucx(tcg_env, temp);
         break;
     case OPC2_32_BO_SWAP_W_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_swap(ctx, r1, temp);
         break;
     case OPC2_32_BO_SWAP_W_POSTINC:
+        gen_check_global_write(ctx, r2);
         gen_swap(ctx, r1, cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_SWAP_W_PREINC:
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
-        gen_swap(ctx, r1, cpu_gpr_a[r2]);
+        gen_check_global_write(ctx, r2);
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
+        tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_swap(ctx, r1, temp);
+        tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_CMPSWAP_W_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_cmpswap(ctx, r1, temp);
         break;
     case OPC2_32_BO_CMPSWAP_W_POSTINC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_cmpswap(ctx, r1, cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_CMPSWAP_W_PREINC:
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
-        gen_cmpswap(ctx, r1, cpu_gpr_a[r2]);
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
+        tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_cmpswap(ctx, r1, temp);
+        tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_BO_SWAPMSK_W_SHORTOFF:
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
         gen_swapmsk(ctx, r1, temp);
         break;
     case OPC2_32_BO_SWAPMSK_W_POSTINC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
         gen_swapmsk(ctx, r1, cpu_gpr_a[r2]);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
         break;
     case OPC2_32_BO_SWAPMSK_W_PREINC:
-        tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r2], off10);
-        gen_swapmsk(ctx, r1, cpu_gpr_a[r2]);
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2);
+        gen_check_mem_trap(ctx, cpu_gpr_a[r2], off10);
+        tcg_gen_addi_i32(temp, cpu_gpr_a[r2], off10);
+        gen_swapmsk(ctx, r1, temp);
+        tcg_gen_mov_i32(cpu_gpr_a[r2], temp);
+        break;
+    case OPC2_32_BO_CACHEA_I_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEA_I_VM_POSTINC:
+    case OPC2_32_BO_CACHEA_I_VM_PREINC:
+    case OPC2_32_BO_CACHEA_W_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEA_W_VM_POSTINC:
+    case OPC2_32_BO_CACHEA_W_VM_PREINC:
+    case OPC2_32_BO_CACHEA_WI_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEA_WI_VM_POSTINC:
+    case OPC2_32_BO_CACHEA_WI_VM_PREINC:
+    case OPC2_32_BO_CACHEI_I_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEI_I_VM_POSTINC:
+    case OPC2_32_BO_CACHEI_I_VM_PREINC:
+    case OPC2_32_BO_CACHEI_W_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEI_W_VM_POSTINC:
+    case OPC2_32_BO_CACHEI_W_VM_PREINC:
+    case OPC2_32_BO_CACHEI_WI_VM_SHORTOFF:
+    case OPC2_32_BO_CACHEI_WI_VM_POSTINC:
+    case OPC2_32_BO_CACHEI_WI_VM_PREINC:
+        /* CACHE*.VM requires virtualization, which is currently disabled. */
+        generate_trap(ctx, TRAPC_INSN_ERR,
+                      has_feature(ctx, TRICORE_FEATURE_18) ? TIN2_UOPC : TIN2_IOPC);
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -4864,34 +5844,56 @@ static void decode_bo_addrmode_ldmst_bitreverse_circular(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_BO_LDMST_BR:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_ldmst(ctx, r1, temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_LDMST_CIRC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
         gen_ldmst(ctx, r1, temp2);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_SWAP_W_BR:
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_swap(ctx, r1, temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_SWAP_W_CIRC:
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
         gen_swap(ctx, r1, temp2);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_CMPSWAP_W_BR:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_cmpswap(ctx, r1, temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_CMPSWAP_W_CIRC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
         gen_cmpswap(ctx, r1, temp2);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
     case OPC2_32_BO_SWAPMSK_W_BR:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp2);
         gen_swapmsk(ctx, r1, temp2);
         gen_helper_br_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1]);
         break;
     case OPC2_32_BO_SWAPMSK_W_CIRC:
+        CHECK_REG_PAIR(r1);
+        gen_check_global_write(ctx, r2 + 1);
+        gen_circ_check(ctx, r2, 4, 4, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
         gen_swapmsk(ctx, r1, temp2);
         gen_helper_circ_update(cpu_gpr_a[r2 + 1], cpu_gpr_a[r2 + 1], t_off10);
         break;
@@ -4912,16 +5914,20 @@ static void decode_bol_opc(DisasContext *ctx, int32_t op1)
 
     switch (op1) {
     case OPC1_32_BOL_LD_A_LONGOFF:
+        gen_check_global_write(ctx, r1);
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], address);
-        tcg_gen_qemu_ld_i32(cpu_gpr_a[r1], temp, ctx->mem_idx, MO_LEUL);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
+        gen_mpu_ld_i32(ctx, cpu_gpr_a[r1], temp, MO_LEUL);
         break;
     case OPC1_32_BOL_LD_W_LONGOFF:
         temp = tcg_temp_new_i32();
         tcg_gen_addi_i32(temp, cpu_gpr_a[r2], address);
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUL);
+        gen_check_ea_segment(ctx, cpu_gpr_a[r2], temp);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_LEUL);
         break;
     case OPC1_32_BOL_LEA_LONGOFF:
+        gen_check_global_write(ctx, r1);
         tcg_gen_addi_i32(cpu_gpr_a[r1], cpu_gpr_a[r2], address);
         break;
     case OPC1_32_BOL_ST_A_LONGOFF:
@@ -5266,13 +6272,24 @@ static void decode_rc_serviceroutine(DisasContext *ctx)
     switch (op2) {
     case OPC2_32_RC_BISR:
         if (ctx->priv == TRICORE_PRIV_SM) {
-            gen_helper_1arg(bisr, const9);
+            gen_helper_bisr(tcg_env, tcg_constant_i32(const9),
+                             tcg_constant_i32(ctx->pc_succ_insn));
         } else {
             generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
         }
         break;
     case OPC2_32_RC_SYSCALL:
         generate_trap(ctx, TRAPC_SYSCALL, const9 & 0xff);
+        break;
+    case OPC2_32_RC_HVCALL:
+        if (has_feature(ctx, TRICORE_FEATURE_18))
+        {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        else
+        {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -5570,6 +6587,7 @@ static void decode_rlc_opc(DisasContext *ctx,
         gen_addi_d(cpu_gpr_d[r2], cpu_gpr_d[r1], const16 << 16);
         break;
     case OPC1_32_RLC_ADDIH_A:
+        gen_check_global_write(ctx, r2);
         tcg_gen_addi_i32(cpu_gpr_a[r2], cpu_gpr_a[r1], const16 << 16);
         break;
     case OPC1_32_RLC_MFCR:
@@ -5596,11 +6614,34 @@ static void decode_rlc_opc(DisasContext *ctx,
         tcg_gen_movi_i32(cpu_gpr_d[r2], const16 << 16);
         break;
     case OPC1_32_RLC_MOVH_A:
+        gen_check_global_write(ctx, r2);
         tcg_gen_movi_i32(cpu_gpr_a[r2], const16 << 16);
         break;
     case OPC1_32_RLC_MTCR:
         const16 = MASK_OP_RLC_CONST16(ctx->opcode);
         gen_mtcr(ctx, cpu_gpr_d[r1], const16);
+        break;
+    case OPC1_32_RLC_MTDCR:
+        if (has_feature(ctx, TRICORE_FEATURE_18))
+        {
+            const16 = MASK_OP_RLC_CONST16(ctx->opcode);
+            CHECK_REG_PAIR(r1);
+            gen_mtdcr(ctx, cpu_gpr_d[r1],cpu_gpr_d[r1 + 1], const16);
+        } else
+        {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC1_32_RLC_MFDCR:
+        if (has_feature(ctx, TRICORE_FEATURE_18))
+        {
+            const16 = MASK_OP_RLC_CONST16(ctx->opcode);
+            CHECK_REG_PAIR(r2);
+            gen_mfdcr(ctx, cpu_gpr_d[r2],cpu_gpr_d[r2 + 1], const16);
+        } else
+        {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -6039,14 +7080,17 @@ static void decode_rr_address(DisasContext *ctx)
 
     switch (op2) {
     case OPC2_32_RR_ADD_A:
+        gen_check_global_write(ctx, r3);
         tcg_gen_add_i32(cpu_gpr_a[r3], cpu_gpr_a[r1], cpu_gpr_a[r2]);
         break;
     case OPC2_32_RR_ADDSC_A:
+        gen_check_global_write(ctx, r3);
         temp = tcg_temp_new_i32();
         tcg_gen_shli_i32(temp, cpu_gpr_d[r1], n);
         tcg_gen_add_i32(cpu_gpr_a[r3], cpu_gpr_a[r2], temp);
         break;
     case OPC2_32_RR_ADDSC_AT:
+        gen_check_global_write(ctx, r3);
         temp = tcg_temp_new_i32();
         tcg_gen_sari_i32(temp, cpu_gpr_d[r1], 3);
         tcg_gen_add_i32(temp, cpu_gpr_a[r2], temp);
@@ -6068,9 +7112,11 @@ static void decode_rr_address(DisasContext *ctx)
                            cpu_gpr_a[r2]);
         break;
     case OPC2_32_RR_MOV_A:
+        gen_check_global_write(ctx, r3);
         tcg_gen_mov_i32(cpu_gpr_a[r3], cpu_gpr_d[r2]);
         break;
     case OPC2_32_RR_MOV_AA:
+        gen_check_global_write(ctx, r3);
         tcg_gen_mov_i32(cpu_gpr_a[r3], cpu_gpr_a[r2]);
         break;
     case OPC2_32_RR_MOV_D:
@@ -6084,6 +7130,7 @@ static void decode_rr_address(DisasContext *ctx)
         tcg_gen_setcondi_i32(TCG_COND_NE, cpu_gpr_d[r3], cpu_gpr_a[r1], 0);
         break;
     case OPC2_32_RR_SUB_A:
+        gen_check_global_write(ctx, r3);
         tcg_gen_sub_i32(cpu_gpr_a[r3], cpu_gpr_a[r1], cpu_gpr_a[r2]);
         break;
     default:
@@ -6108,12 +7155,22 @@ static void decode_rr_idirect(DisasContext *ctx)
         tcg_gen_movi_i32(cpu_gpr_a[11], ctx->pc_succ_insn);
         break;
     case OPC2_32_RR_CALLI:
-        gen_helper_1arg(call, ctx->pc_succ_insn);
-        tcg_gen_andi_i32(cpu_PC, cpu_gpr_a[r1], ~0x1);
+        gen_helper_call(tcg_env, tcg_constant_i32(ctx->pc_succ_insn),
+                         cpu_gpr_a[r1]);
         break;
     case OPC2_32_RR_FCALLI:
         gen_fcall_save_ctx(ctx);
         tcg_gen_andi_i32(cpu_PC, cpu_gpr_a[r1], ~0x1);
+        break;
+    case OPC2_32_RR_JRI:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i32 temp;
+            temp = tcg_temp_new_i32();
+            tcg_gen_andi_i32(temp, cpu_gpr_a[r1], ~0x1);
+            tcg_gen_add_i32(cpu_PC, temp, cpu_PC);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -6129,7 +7186,7 @@ static void decode_rr_divide(DisasContext *ctx)
 
     TCGv_i32 temp, temp2, temp3;
 
-    op2 = MASK_OP_RR_OP2(ctx->opcode);
+    op2 = MASK_OP_RR_OP2E(ctx->opcode);
     r3 = MASK_OP_RR_D(ctx->opcode);
     r2 = MASK_OP_RR_S2(ctx->opcode);
     r1 = MASK_OP_RR_S1(ctx->opcode);
@@ -6339,6 +7396,421 @@ static void decode_rr_divide(DisasContext *ctx)
         break;
     case OPC2_32_RR_QSEED_F:
         gen_helper_qseed(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1]);
+        break;
+    case OPC2_32_RR_ABS_F:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_fabs(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+            qemu_log("TRAP: gen_helper_fabs not executed\n");
+        }
+        break;
+    case OPC2_32_RR_ABS_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dabs(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_CMP_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dcmp(cpu_gpr_d[r3], tcg_env, t1, t2);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOI:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftoi(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOIZ:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftoiz(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOU:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftou(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOUZ:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftouz(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOIN:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftoin(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftof(cpu_gpr_d[r3], tcg_env, t1);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOL:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftol(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOLZ:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftolz(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOUL:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftoul(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DFTOULZ:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dftoulz(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DIV_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_ddiv(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DIV64:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_divide64(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_DIV64_U:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_divide64_u(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_REM64:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_reminder64(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+
+    case OPC2_32_RR_REM64_U:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_reminder64_u(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_FTODF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            CHECK_REG_PAIR(r3);
+            gen_helper_ftodf(t3, tcg_env, cpu_gpr_d[r1]);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_FTOIN:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_ftoin(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MUL_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dmul(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MULP_B:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            gen_helper_mulp_b(t3, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_NEG_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dneg(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_NEG_F:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_fneg(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_QSEED_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dqseed(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_ULTODF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_ultodf(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_LTODF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_ltodf(t3, tcg_env, t1);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_ITODF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            CHECK_REG_PAIR(r3);
+            gen_helper_itodf(t3, tcg_env, cpu_gpr_d[r1]);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_UTODF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            CHECK_REG_PAIR(r3);
+            gen_helper_utodf(t3, tcg_env, cpu_gpr_d[r1]);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                    } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MAX_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dmax(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MAX_F:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_fmax(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MIN_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dmin(t3, tcg_env, t1, t2);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r3], cpu_gpr_d[r3 + 1], t3);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_MIN_F:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_fmin(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_Q31TOF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_q31tof(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_FTOQ31:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+           gen_helper_ftoq31(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RR_FTOQ31Z:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_ftoq31z(cpu_gpr_d[r3], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r2]);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -6662,7 +8134,7 @@ static void decode_rrr_divide(DisasContext *ctx)
 
     int r1, r2, r3, r4;
 
-    op2 = MASK_OP_RRR_OP2(ctx->opcode);
+    op2 = MASK_OP_RRR_OP2E(ctx->opcode);
     r1 = MASK_OP_RRR_S1(ctx->opcode);
     r2 = MASK_OP_RRR_S2(ctx->opcode);
     r3 = MASK_OP_RRR_S3(ctx->opcode);
@@ -6726,9 +8198,15 @@ static void decode_rrr_divide(DisasContext *ctx)
         break;
     case OPC2_32_RRR_ADD_F:
         gen_helper_fadd(cpu_gpr_d[r4], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r3]);
+#ifdef TC_1_8_DEBUG
+        qemu_log("\nIFX log Info: Tricore instruction 'add.f' executed\n");
+#endif
         break;
     case OPC2_32_RRR_SUB_F:
         gen_helper_fsub(cpu_gpr_d[r4], tcg_env, cpu_gpr_d[r1], cpu_gpr_d[r3]);
+#ifdef TC_1_8_DEBUG
+        qemu_log("\nIFX log Info: Tricore instruction 'sub.f' executed\n");
+#endif
         break;
     case OPC2_32_RRR_MADD_F:
         gen_helper_fmadd(cpu_gpr_d[r4], tcg_env, cpu_gpr_d[r1],
@@ -6737,6 +8215,82 @@ static void decode_rrr_divide(DisasContext *ctx)
     case OPC2_32_RRR_MSUB_F:
         gen_helper_fmsub(cpu_gpr_d[r4], tcg_env, cpu_gpr_d[r1],
                          cpu_gpr_d[r2], cpu_gpr_d[r3]);
+        break;
+    case OPC2_32_RRR_ADD_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            TCGv_i64 t4 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t3, cpu_gpr_d[r3], cpu_gpr_d[r3 + 1]);
+            CHECK_REG_PAIR(r4);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dadd(t4, tcg_env, t1, t3);
+#ifdef TC_1_8_DEBUG
+            qemu_log("\nIFX log Info: Tricore instruction 'add.df' executed\n");
+#endif
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r4], cpu_gpr_d[r4 + 1], t4);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RRR_SUB_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            TCGv_i64 t4 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t3, cpu_gpr_d[r3], cpu_gpr_d[r3 + 1]);
+            CHECK_REG_PAIR(r4);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dsub(t4, tcg_env, t1, t3);
+#ifdef TC_1_8_DEBUG
+            qemu_log("\nIFX log Info: Tricore instruction 'sub.df' executed\n");
+#endif
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r4], cpu_gpr_d[r4 + 1], t4);
+                                            } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RRR_MADD_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            TCGv_i64 t4 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            tcg_gen_concat_i32_i64(t3, cpu_gpr_d[r3], cpu_gpr_d[r3 + 1]);
+            CHECK_REG_PAIR(r4);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dmadd(t4, tcg_env, t1, t2, t3);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r4], cpu_gpr_d[r4 + 1], t4);
+                                                        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_RRR_MSUB_DF:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            TCGv_i64 t1 = tcg_temp_new_i64();
+            TCGv_i64 t2 = tcg_temp_new_i64();
+            TCGv_i64 t3 = tcg_temp_new_i64();
+            TCGv_i64 t4 = tcg_temp_new_i64();
+            tcg_gen_concat_i32_i64(t1, cpu_gpr_d[r1], cpu_gpr_d[r1 + 1]);
+            tcg_gen_concat_i32_i64(t2, cpu_gpr_d[r2], cpu_gpr_d[r2 + 1]);
+            tcg_gen_concat_i32_i64(t3, cpu_gpr_d[r3], cpu_gpr_d[r3 + 1]);
+            CHECK_REG_PAIR(r4);
+            CHECK_REG_PAIR(r3);
+            CHECK_REG_PAIR(r2);
+            CHECK_REG_PAIR(r1);
+            gen_helper_dmsub(t4, tcg_env, t1, t2, t3);
+            tcg_gen_extr_i64_i32(cpu_gpr_d[r4], cpu_gpr_d[r4 + 1], t4);
+                                                        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -7909,7 +9463,7 @@ static void decode_rrrw_extract_insert(DisasContext *ctx)
         } else {
             tcg_gen_andi_i32(temp, cpu_gpr_d[r3], 0x1f);
             tcg_gen_shr_i32(cpu_gpr_d[r4], cpu_gpr_d[r1], temp);
-            tcg_gen_andi_i32(cpu_gpr_d[r4], cpu_gpr_d[r4], ~0u >> (32 - width));
+            tcg_gen_andi_i32(cpu_gpr_d[r4], cpu_gpr_d[r4], ~0u >> (32-width));
         }
         break;
     case OPC2_32_RRRW_IMASK:
@@ -7933,6 +9487,27 @@ static void decode_rrrw_extract_insert(DisasContext *ctx)
     }
 }
 
+static bool gen_interrupt_privilege(DisasContext *ctx)
+{
+    if (ctx->priv == TRICORE_PRIV_SM) {
+        return true;
+    }
+    if (ctx->priv != TRICORE_PRIV_UM1) {
+        return false;
+    }
+    if (has_feature(ctx, TRICORE_FEATURE_18)) {
+        TCGv_i32 config = tcg_temp_new_i32();
+        TCGLabel *allowed = gen_new_label();
+
+        tcg_gen_ld_i32(config, tcg_env, offsetof(CPUTriCoreState, SYSCON));
+        tcg_gen_andi_i32(config, config, 1 << 16);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, config, 0, allowed);
+        generate_trap_cond(ctx, TRAPC_PROT, TIN1_PRIV);
+        gen_set_label(allowed);
+    }
+    return true;
+}
+
 /* SYS Format*/
 static void decode_sys_interrupts(DisasContext *ctx)
 {
@@ -7947,9 +9522,10 @@ static void decode_sys_interrupts(DisasContext *ctx)
     switch (op2) {
     case OPC2_32_SYS_DEBUG:
         /* raise EXCP_DEBUG */
+        gen_debug(ctx);
         break;
     case OPC2_32_SYS_DISABLE:
-        if (ctx->priv == TRICORE_PRIV_SM || ctx->priv == TRICORE_PRIV_UM1) {
+        if (gen_interrupt_privilege(ctx)) {
             tcg_gen_andi_i32(cpu_ICR, cpu_ICR, ~ctx->icr_ie_mask);
         } else {
             generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
@@ -7957,7 +9533,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
         break;
     case OPC2_32_SYS_DISABLE_D:
         if (has_feature(ctx, TRICORE_FEATURE_16)) {
-            if (ctx->priv == TRICORE_PRIV_SM || ctx->priv == TRICORE_PRIV_UM1) {
+            if (gen_interrupt_privilege(ctx)) {
                 tcg_gen_extract_i32(cpu_gpr_d[r1], cpu_ICR,
                         ctx->icr_ie_offset, 1);
                 tcg_gen_andi_i32(cpu_ICR, cpu_ICR, ~ctx->icr_ie_mask);
@@ -7967,12 +9543,14 @@ static void decode_sys_interrupts(DisasContext *ctx)
         } else {
             generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
         }
+        break;
     case OPC2_32_SYS_DSYNC:
+        tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
         break;
     case OPC2_32_SYS_ENABLE:
-        if (ctx->priv == TRICORE_PRIV_SM || ctx->priv == TRICORE_PRIV_UM1) {
+        if (gen_interrupt_privilege(ctx)) {
             tcg_gen_ori_i32(cpu_ICR, cpu_ICR, ctx->icr_ie_mask);
-            ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+            ctx->base.is_jmp = DISAS_IRQ_CHECK;
         } else {
             generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
         }
@@ -7987,15 +9565,6 @@ static void decode_sys_interrupts(DisasContext *ctx)
     case OPC2_32_SYS_FRET:
         gen_fret(ctx);
         break;
-    case OPC2_32_SYS_WAIT:
-        if (has_feature(ctx, TRICORE_FEATURE_161)) {
-            gen_save_pc(ctx->pc_succ_insn);
-            gen_helper_wait(tcg_env);
-            ctx->base.is_jmp = DISAS_EXIT;
-        } else {
-            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
-        }
-        break;
     case OPC2_32_SYS_RFE:
         gen_helper_rfe(tcg_env);
         ctx->base.is_jmp = DISAS_EXIT;
@@ -8005,7 +9574,7 @@ static void decode_sys_interrupts(DisasContext *ctx)
             tmp = tcg_temp_new_i32();
             l1 = gen_new_label();
 
-            tcg_gen_ld_i32(tmp, tcg_env, offsetof(CPUTriCoreState, DBGSR));
+            tcg_gen_ld32u_tl(tmp, tcg_env, offsetof(CPUTriCoreState, DBGSR));
             tcg_gen_andi_i32(tmp, tmp, MASK_DBGSR_DE);
             tcg_gen_brcondi_i32(TCG_COND_NE, tmp, 1, l1);
             gen_helper_rfm(tcg_env);
@@ -8019,14 +9588,14 @@ static void decode_sys_interrupts(DisasContext *ctx)
         gen_helper_rslcx(tcg_env);
         break;
     case OPC2_32_SYS_SVLCX:
-        gen_helper_svlcx(tcg_env);
+        gen_helper_svlcx(tcg_env, tcg_constant_i32(ctx->pc_succ_insn));
         break;
     case OPC2_32_SYS_RESTORE:
         if (has_feature(ctx, TRICORE_FEATURE_16)) {
-            if (ctx->priv == TRICORE_PRIV_SM || ctx->priv == TRICORE_PRIV_UM1) {
+            if (gen_interrupt_privilege(ctx)) {
                 tcg_gen_deposit_i32(cpu_ICR, cpu_ICR, cpu_gpr_d[r1],
                         ctx->icr_ie_offset, 1);
-                ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+                ctx->base.is_jmp = DISAS_IRQ_CHECK;
             } else {
                 generate_trap(ctx, TRAPC_PROT, TIN1_PRIV);
             }
@@ -8037,14 +9606,31 @@ static void decode_sys_interrupts(DisasContext *ctx)
     case OPC2_32_SYS_TRAPSV:
         l1 = gen_new_label();
         tcg_gen_brcondi_i32(TCG_COND_GE, cpu_PSW_SV, 0, l1);
-        generate_trap(ctx, TRAPC_ASSERT, TIN5_SOVF);
+        generate_trap_cond(ctx, TRAPC_ASSERT, TIN5_SOVF);
         gen_set_label(l1);
         break;
     case OPC2_32_SYS_TRAPV:
         l1 = gen_new_label();
         tcg_gen_brcondi_i32(TCG_COND_GE, cpu_PSW_V, 0, l1);
-        generate_trap(ctx, TRAPC_ASSERT, TIN5_OVF);
+        generate_trap_cond(ctx, TRAPC_ASSERT, TIN5_OVF);
         gen_set_label(l1);
+        break;
+    case OPC2_32_SYS_WAIT:
+        if (has_feature(ctx, TRICORE_FEATURE_16)) {
+            gen_save_pc(ctx->pc_succ_insn);
+            gen_helper_wait(tcg_env);
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
+        break;
+    case OPC2_32_SYS_RFH:
+        if (has_feature(ctx, TRICORE_FEATURE_18)) {
+            gen_helper_rfh(tcg_env);
+            ctx->base.is_jmp = DISAS_EXIT;
+            break;
+        } else {
+            generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
+        }
         break;
     default:
         generate_trap(ctx, TRAPC_INSN_ERR, TIN2_IOPC);
@@ -8094,19 +9680,20 @@ static void decode_32Bit_opc(DisasContext *ctx)
         temp2 = tcg_temp_new_i32();
 
         tcg_gen_shri_i32(temp2, cpu_gpr_d[r1], 16);
-        tcg_gen_qemu_st_i32(temp2, temp, ctx->mem_idx, MO_LEUW);
+        gen_mpu_st_i32(ctx, temp2, temp, MO_LEUW);
         break;
     case OPC1_32_ABS_LD_Q:
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
         temp = tcg_constant_i32(EA_ABS_FORMAT(address));
 
-        tcg_gen_qemu_ld_i32(cpu_gpr_d[r1], temp, ctx->mem_idx, MO_LEUW);
+        gen_mpu_ld_i32(ctx, cpu_gpr_d[r1], temp, MO_LEUW);
         tcg_gen_shli_i32(cpu_gpr_d[r1], cpu_gpr_d[r1], 16);
         break;
     case OPCM_32_ABS_LEA_LHA:
         address = MASK_OP_ABS_OFF18(ctx->opcode);
         r1 = MASK_OP_ABS_S1D(ctx->opcode);
+        gen_check_global_write(ctx, r1);
 
         if (has_feature(ctx, TRICORE_FEATURE_162)) {
             op2 = MASK_OP_ABS_OP2(ctx->opcode);
@@ -8128,10 +9715,11 @@ static void decode_32Bit_opc(DisasContext *ctx)
         temp = tcg_constant_i32(EA_ABS_FORMAT(address));
         temp2 = tcg_temp_new_i32();
 
-        tcg_gen_qemu_ld_i32(temp2, temp, ctx->mem_idx, MO_UB);
+        gen_data_check(ctx, temp, 1, 1, TRICORE_MPU_READ | TRICORE_MPU_WRITE);
+        gen_mpu_ld_i32(ctx, temp2, temp, MO_UB);
         tcg_gen_andi_i32(temp2, temp2, ~(0x1u << bpos));
         tcg_gen_ori_i32(temp2, temp2, (b << bpos));
-        tcg_gen_qemu_st_i32(temp2, temp, ctx->mem_idx, MO_UB);
+        gen_mpu_st_i32(ctx, temp2, temp, MO_UB);
         break;
 /* B-format */
     case OPC1_32_B_CALL:
@@ -8288,6 +9876,8 @@ static void decode_32Bit_opc(DisasContext *ctx)
     case OPC1_32_RLC_MOV_H:
     case OPC1_32_RLC_MOVH_A:
     case OPC1_32_RLC_MTCR:
+    case OPC1_32_RLC_MFDCR:
+    case OPC1_32_RLC_MTDCR:
         decode_rlc_opc(ctx, op1);
         break;
 /* RR Format */
@@ -8400,7 +9990,10 @@ static void tricore_tr_init_disas_context(DisasContextBase *dcbase,
 
     uint32_t tb_flags = (uint32_t)ctx->base.tb->flags;
     ctx->priv = FIELD_EX32(tb_flags, TB_FLAGS, PRIV);
+    ctx->mpu_enabled = FIELD_EX32(tb_flags, TB_FLAGS, MPU);
+    ctx->global_write_allowed = FIELD_EX32(tb_flags, TB_FLAGS, GW);
 
+    ctx->calli_stage = 0;
     ctx->features = env->features;
     if (has_feature(ctx, TRICORE_FEATURE_161)) {
         ctx->icr_ie_mask = R_ICR_IE_161_MASK;
@@ -8413,13 +10006,86 @@ static void tricore_tr_init_disas_context(DisasContextBase *dcbase,
 
 static void tricore_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
+    DisasContext *ctx = container_of(db, DisasContext, base);
+
+    if (getenv("TC4X_COOP_NS") &&
+        !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        TCGv_i32 steps = tcg_temp_new_i32();
+        TCGLabel *ready = gen_new_label();
+
+        tcg_gen_ld_i32(steps, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_slice_steps));
+        tcg_gen_subi_i32(steps, steps, 1);
+        tcg_gen_st_i32(steps, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_slice_steps));
+        tcg_gen_brcondi_i32(TCG_COND_GT, steps, 0, ready);
+        gen_helper_diagnostic_slice_check(tcg_env,
+                                           tcg_constant_i32(db->pc_first));
+        gen_set_label(ready);
+    }
 }
 
 static void tricore_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
+    uint32_t timeline_event = tc4x_timeline_pc_event(ctx->base.pc_next);
 
     tcg_gen_insn_start(ctx->base.pc_next, 0, 0);
+    if (timeline_event) {
+        gen_helper_tc4x_timeline_pc(tcg_env,
+            tcg_constant_i32(timeline_event),
+            tcg_constant_i32(ctx->base.pc_next),
+            cpu_gpr_d[4], cpu_gpr_d[5], cpu_gpr_d[6], cpu_gpr_d[7]);
+    }
+    if (spi_return_trace_enabled &&
+        !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        switch (ctx->base.pc_next) {
+        case 0x80161e5e: case 0x80161e8e: case 0x80161ea2:
+        case 0x80161ebc: case 0x80161ec0: case 0x80161ec4:
+            gen_helper_diagnostic_spi_return(tcg_env, tcg_constant_i32(ctx->base.pc_next));
+            break;
+        }
+    }
+    if (pointer_slots_enabled && ctx->base.pc_next == 0x8016cc84) {
+        tcg_gen_st_i32(cpu_gpr_a[15], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_stages) + 16);
+        tcg_gen_st_i32(cpu_gpr_a[10], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_stages) + 20);
+        tcg_gen_st_i32(cpu_gpr_d[15], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_stages) + 24);
+        tcg_gen_st_i32(cpu_gpr_d[0], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_stages) + 28);
+    }
+
+    if (pointer_slots_enabled) {
+        int stage = -1;
+        TCGv_i32 addr = cpu_gpr_a[10];
+        switch (ctx->base.pc_next) {
+        case 0x8016cc50: stage = 0; break;
+
+        case 0x8016cc86: stage = 1; break;
+        case 0x8016cca8: stage = 2; break;
+        case 0x80162a7c: stage = 3; addr = cpu_gpr_a[12]; break;
+        }
+        if (stage >= 0) {
+            TCGv_i32 value = tcg_temp_new_i32();
+            tcg_gen_qemu_ld_i32(value, addr, ctx->mem_idx, MO_LEUL);
+            tcg_gen_st_i32(value, tcg_env,
+                offsetof(CPUTriCoreState, diagnostic_pointer_stages) + stage * 4);
+        }
+    }
+
+    if (pointer_slots_enabled && ctx->base.pc_next == 0x8016cc4e) {
+        tcg_gen_st_i32(cpu_gpr_a[15], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_value));
+        tcg_gen_st_i32(cpu_gpr_d[8], tcg_env, offsetof(CPUTriCoreState, diagnostic_pointer_pdu));
+    }
+
+    if (pointer_trace_enabled) {
+        switch (ctx->base.pc_next) {
+        case 0x8016cc4e: case 0x8016cc50: case 0x8016cc84:
+        case 0x8016cc86: case 0x8016cca8:
+        case 0x80162a7c: case 0x80162a7e:
+            gen_helper_diagnostic_pointer(tcg_env, tcg_constant_i32(ctx->base.pc_next));
+            break;
+        }
+    }
+
 }
 
 static bool insn_crosses_page(DisasContext *ctx, CPUTriCoreState *env)
@@ -8438,6 +10104,27 @@ static bool insn_crosses_page(DisasContext *ctx, CPUTriCoreState *env)
 }
 
 
+
+/* Isolated bounded task timing; absent environment means no generated hook. */
+static bool task_window_enabled;
+static uint32_t task_window_start, task_window_end;
+
+static bool task_window_pc_match(uint32_t pc, uint32_t target)
+{
+    return pc == target || (pc ^ target) == 0x20000000;
+}
+
+static void __attribute__((constructor)) task_window_translate_init(void)
+{
+    const char *start = getenv("TC4X_TASK_START_PC");
+    const char *end = getenv("TC4X_TASK_END_PC");
+    if (start && end) {
+        task_window_start = g_ascii_strtoull(start, NULL, 0);
+        task_window_end = g_ascii_strtoull(end, NULL, 0);
+        task_window_enabled = task_window_start != task_window_end;
+    }
+}
+
 static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -8445,8 +10132,22 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     uint16_t insn_lo;
     bool is_16bit;
 
+    if (task_window_enabled &&
+        (task_window_pc_match(ctx->base.pc_next, task_window_start) ||
+         task_window_pc_match(ctx->base.pc_next, task_window_end))) {
+        gen_helper_diagnostic_task_window(tcg_env,
+            tcg_constant_i32(
+                task_window_pc_match(ctx->base.pc_next, task_window_start)));
+    }
     insn_lo = translator_lduw_end(env, &ctx->base, ctx->base.pc_next, MO_LE);
     is_16bit = tricore_insn_is_16bit(insn_lo);
+    ctx->mpu_checked = 0;
+    /* The LMU's SRI APU is independent of the core-local MPU enable. */
+    if (ctx->mpu_enabled || tricore_sri_memory(env, ctx->base.pc_next)) {
+        gen_helper_mpu_check(tcg_env, tcg_constant_i32(ctx->base.pc_next),
+                             tcg_constant_i32(is_16bit ? 2 : 4),
+                             tcg_constant_i32(TRICORE_MPU_EXEC));
+    }
     if (is_16bit) {
         ctx->opcode = insn_lo;
         ctx->pc_succ_insn = ctx->base.pc_next + 2;
@@ -8457,6 +10158,24 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         ctx->opcode = insn_hi << 16 | insn_lo;
         ctx->pc_succ_insn = ctx->base.pc_next + 4;
         decode_32Bit_opc(ctx);
+    }
+    if (constant_calli_enabled) {
+        /* Any intervening instruction invalidates the proof. In particular,
+         * never propagate a value through a call, load, branch or TB split. */
+        if (!is_16bit && MASK_OP_MAJOR(ctx->opcode) == OPC1_32_RLC_MOVH_A) {
+            ctx->calli_constant =
+                (uint32_t)MASK_OP_RLC_CONST16(ctx->opcode) << 16;
+            ctx->calli_reg = MASK_OP_RLC_D(ctx->opcode);
+            ctx->calli_stage = 1;
+        } else if (!is_16bit && ctx->calli_stage == 1 &&
+                   MASK_OP_MAJOR(ctx->opcode) == OPC1_32_BOL_LEA_LONGOFF &&
+                   ctx->calli_reg == MASK_OP_BOL_S2(ctx->opcode)) {
+            ctx->calli_constant += MASK_OP_BOL_OFF16_SEXT(ctx->opcode);
+            ctx->calli_reg = MASK_OP_BOL_S1D(ctx->opcode);
+            ctx->calli_stage = 2;
+        } else {
+            ctx->calli_stage = 0;
+        }
     }
     ctx->base.pc_next = ctx->pc_succ_insn;
 
@@ -8476,10 +10195,39 @@ static void tricore_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
 
+    if (guest_insns_trace_enabled) {
+        TCGv_i64 insns = tcg_temp_new_i64();
+
+        tcg_gen_ld_i64(insns, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_guest_insns));
+        tcg_gen_addi_i64(insns, insns, dcbase->num_insns);
+        tcg_gen_st_i64(insns, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_guest_insns));
+    }
+
     switch (ctx->base.is_jmp) {
     case DISAS_TOO_MANY:
         gen_goto_tb(ctx, 0, ctx->base.pc_next);
         break;
+    case DISAS_IRQ_CHECK:
+    {
+        TCGLabel *masked = gen_new_label();
+        TCGv_i32 enabled = tcg_temp_new_i32();
+        TCGv_i32 pending = tcg_temp_new_i32();
+        TCGv_i32 current = tcg_temp_new_i32();
+
+        tcg_gen_andi_i32(enabled, cpu_ICR, ctx->icr_ie_mask);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, enabled, 0, masked);
+        gen_helper_icr_read(pending, tcg_env);
+        tcg_gen_extract_i32(pending, pending, 16, 8);
+        tcg_gen_extract_i32(current, cpu_ICR, 0, 8);
+        tcg_gen_brcond_i32(TCG_COND_LEU, pending, current, masked);
+        gen_save_pc(ctx->base.pc_next);
+        tcg_gen_exit_tb(NULL, 0);
+        gen_set_label(masked);
+        gen_goto_tb(ctx, 0, ctx->base.pc_next);
+        break;
+    }
     case DISAS_EXIT_UPDATE:
         gen_save_pc(ctx->base.pc_next);
         /* fall through */
@@ -8509,8 +10257,7 @@ void tricore_translate_code(CPUState *cs, TranslationBlock *tb,
 {
     DisasContext ctx;
     translator_loop(cs, tb, max_insns, pc, host_pc,
-                    &tricore_tr_ops, &ctx.base,
-                    TCG_TYPE_VA);
+                    &tricore_tr_ops, &ctx.base, TCG_TYPE_VA);
 }
 
 /*
@@ -8523,6 +10270,11 @@ void cpu_state_reset(CPUTriCoreState *env)
 {
     /* Reset Regs to Default Value */
     env->PSW = 0xb80;
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        tricore_compat_write(env, UINT32_MAX);
+        env->PMA0 = env->PMA1 = 0x300;
+        tricore_cpu_apu_reset(env);
+    }
     fpu_set_state(env);
 }
 

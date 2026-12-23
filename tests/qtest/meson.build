@@ -1,4 +1,5 @@
 slow_qtests = {
+  'tricore-tc4z-test': 900,
   'ahci-test': 150,
   'aspeed_smc-test': 360,
   'bios-tables-test' : 910,
@@ -18,6 +19,18 @@ slow_qtests = {
   'qos-test': 120,
   'vmgenid-test': 610,
 }
+
+if config_all_devices.has_key('CONFIG_TC4DX_SOC')
+  qtests_tricore = [
+    'tricore-can-transport',
+    'tricore-can-transport-api',
+    'tricore-ici-multicore',
+    'tricore-dma-acceptance',
+    'tricore-register-semantics',
+    'tricore-mmio-fuzz',
+    'tricore-tc4z-test',
+  ]
+endif
 
 qtests_generic = [
   'cdrom-test',
@@ -417,6 +430,7 @@ if get_option('replication').allowed()
 endif
 
 qtests = {
+  'tricore-can-transport-api': [files('../../net/can/can_core.c')],
   'aspeed-acry-test': [files('aspeed-acry-test.c'),
                        crypto],
   'aspeed_hace-test': [files('aspeed-hace-utils.c', 'aspeed_hace-test.c'),

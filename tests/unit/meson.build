@@ -158,7 +158,10 @@ if have_system
   if not get_option('tsan')
     if host_os != 'windows'
         tests += {
-          'test-char': ['socket-helpers.c', qom, io, chardev]
+          'test-char': ['socket-helpers.c', qom, io, chardev],
+          'test-can-chardev': [qom, io, chardev,
+            '../../net/can/can_core.c', '../../net/can/can_host.c',
+            '../../net/can/can_chardev.c'],
         }
     endif
 

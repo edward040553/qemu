@@ -44,3 +44,4 @@ specific_ss.add(when: 'CONFIG_TERMINAL3270', if_true: files('terminal3270.c'))
 specific_ss.add(when: 'CONFIG_PSERIES', if_true: files('spapr_vty.c'))
 
 specific_ss.add(when: 'CONFIG_TRICORE_ASCLIN', if_true: files('tricore_asclin.c'))
+specific_ss.add(when: 'CONFIG_TC4DX_SOC', if_true: files('tc4x_asclin.c'))

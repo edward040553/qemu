@@ -186,6 +186,21 @@ static void *qtest_server_send_opaque;
  *  > readq ADDR
  *  < OK VALUE
  *
+ * Scalar reads with explicit bus attributes (without executing a CPU load):
+ *
+ * .. code-block:: none
+ *
+ *  > read-attrs ADDR SIZE REQUESTER USER SECURE PID DEBUG SPACE MEMORY ADDRTYPE UNSPECIFIED
+ *  < OK VALUE MEMTXRESULT
+ *  > write-attrs ADDR SIZE REQUESTER USER SECURE PID DEBUG SPACE MEMORY ADDRTYPE UNSPECIFIED VALUE
+ *  < OK MEMTXRESULT
+ *
+ * SIZE is 1, 2, 4 or 8 bytes. VALUE uses target byte order. Attribute fields
+ * use the MemTxAttrs meanings; REQUESTER is 16 bits, PID 8 bits, SPACE 2 bits,
+ * and all remaining fields are booleans. MEMTXRESULT is the memory transaction
+ * result, including permission/decode failures. Ordinary read commands retain
+ * their unspecified-attribute behavior.
+ *
  * .. code-block:: none
  *
  *  > read ADDR SIZE
@@ -344,13 +359,38 @@ void qtest_set_command_cb(bool (*pc_cb)(CharFrontend *chr, gchar **words))
     process_command_cb = pc_cb;
 }
 
+/* Output interception replaces the wire. Forward the level as well as
+ * reporting it, so the device downstream still observes the transition.
+ * Input observers already run alongside the original handler. */
+static void qtest_irq_out_handler(void *opaque, int n, int level)
+{
+    qemu_irq *disconnected = opaque;
+
+    qemu_set_irq(*disconnected, level);
+    qtest_irq_handler(NULL, n, level);
+}
+
 static void qtest_install_gpio_out_intercept(DeviceState *dev, const char *name, int n)
 {
     qemu_irq *disconnected = g_new0(qemu_irq, 1);
-    qemu_irq icpt = qemu_allocate_irq(qtest_irq_handler,
+    qemu_irq icpt = qemu_allocate_irq(qtest_irq_out_handler,
                                       disconnected, n);
 
     *disconnected = qdev_intercept_gpio_out(dev, icpt, name, n);
+}
+
+/* Preserve CPU-local aliases, but use the debug view when provided. Tests
+ * injecting bus attributes retain those attributes; selecting the view does
+ * not convert an explicit master transaction into a debugger transaction. */
+static AddressSpace *qtest_address_space(void)
+{
+    MemTxAttrs debug = { .debug = true };
+    int index = cpu_asidx_from_attrs(first_cpu, debug);
+
+    if (index == cpu_asidx_from_attrs(first_cpu, (MemTxAttrs) { 0 })) {
+        return first_cpu->as;
+    }
+    return cpu_get_address_space(first_cpu, index);
 }
 
 static void qtest_process_command(CharFrontend *chr, gchar **words)
@@ -520,25 +560,70 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
 
         if (words[0][5] == 'b') {
             uint8_t data = value;
-            address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                 &data, 1);
         } else if (words[0][5] == 'w') {
             uint16_t data = value;
             tswap16s(&data);
-            address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                 &data, 2);
         } else if (words[0][5] == 'l') {
             uint32_t data = value;
             tswap32s(&data);
-            address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                 &data, 4);
         } else if (words[0][5] == 'q') {
             uint64_t data = value;
             tswap64s(&data);
-            address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                 &data, 8);
         }
         qtest_send(chr, "OK\n");
+    } else if (strcmp(words[0], "read-attrs") == 0 ||
+               strcmp(words[0], "write-attrs") == 0) {
+        uint64_t fields[11], value;
+        uint8_t data[8];
+        MemTxAttrs attrs = { 0 };
+        MemTxResult result;
+        unsigned size;
+        bool write = strcmp(words[0], "write-attrs") == 0;
+
+        g_assert_cmpuint(g_strv_length(words), ==, write ? 13 : 12);
+        for (unsigned i = 0; i < ARRAY_SIZE(fields); i++) {
+            g_assert_cmpint(qemu_strtou64(words[i + 1], NULL, 0, &fields[i]), ==, 0);
+        }
+        g_assert(fields[1] == 1 || fields[1] == 2 ||
+                 fields[1] == 4 || fields[1] == 8);
+        g_assert(fields[2] <= UINT16_MAX && fields[5] <= UINT8_MAX &&
+                 fields[7] <= 3);
+        g_assert(fields[3] <= 1 && fields[4] <= 1 && fields[6] <= 1 &&
+                 fields[8] <= 1 && fields[9] <= 1 && fields[10] <= 1);
+        size = fields[1];
+        attrs.requester_id = fields[2];
+        attrs.user = fields[3];
+        attrs.secure = fields[4];
+        attrs.pid = fields[5];
+        attrs.debug = fields[6];
+        attrs.space = fields[7];
+        attrs.memory = fields[8];
+        attrs.address_type = fields[9];
+        attrs.unspecified = fields[10];
+        if (write) {
+            g_assert_cmpint(qemu_strtou64(words[12], NULL, 0, &value), ==, 0);
+            if (target_big_endian()) {
+                stn_be_p(data, size, value);
+            } else {
+                stn_le_p(data, size, value);
+            }
+            result = address_space_write(qtest_address_space(), fields[0], attrs,
+                                          data, size);
+            qtest_sendf(chr, "OK 0x%x\n", result);
+        } else {
+            memset(data, 0xff, sizeof(data));
+            result = address_space_read(qtest_address_space(), fields[0], attrs, data, size);
+            value = target_big_endian() ? ldn_be_p(data, size) : ldn_le_p(data, size);
+            qtest_sendf(chr, "OK 0x%016" PRIx64 " 0x%x\n", value, result);
+        }
     } else if (strcmp(words[0], "readb") == 0 ||
                strcmp(words[0], "readw") == 0 ||
                strcmp(words[0], "readl") == 0 ||
@@ -553,21 +638,21 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
 
         if (words[0][4] == 'b') {
             uint8_t data;
-            address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                &data, 1);
             value = data;
         } else if (words[0][4] == 'w') {
             uint16_t data;
-            address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                &data, 2);
             value = tswap16(data);
         } else if (words[0][4] == 'l') {
             uint32_t data;
-            address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                &data, 4);
             value = tswap32(data);
         } else if (words[0][4] == 'q') {
-            address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                &value, 8);
             tswap64s(&value);
         }
@@ -587,7 +672,7 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
         g_assert(len);
 
         data = g_malloc(len);
-        address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED, data,
+        address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED, data,
                            len);
 
         enc = qemu_hexdump_line(NULL, data, len, 0, 0);
@@ -608,7 +693,7 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
         g_assert(ret == 0);
 
         data = g_malloc(len);
-        address_space_read(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED, data,
+        address_space_read(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED, data,
                            len);
         b64_data = g_base64_encode(data, len);
         qtest_sendf(chr, "OK %s\n", b64_data);
@@ -642,7 +727,7 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
                 data[i] = 0;
             }
         }
-        address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED, data,
+        address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED, data,
                             len);
         g_free(data);
 
@@ -664,7 +749,7 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
         if (len) {
             data = g_malloc(len);
             memset(data, pattern, len);
-            address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED,
+            address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED,
                                 data, len);
             g_free(data);
         }
@@ -697,7 +782,7 @@ static void qtest_process_command(CharFrontend *chr, gchar **words)
             out_len = MIN(out_len, len);
         }
 
-        address_space_write(first_cpu->as, addr, MEMTXATTRS_UNSPECIFIED, data,
+        address_space_write(qtest_address_space(), addr, MEMTXATTRS_UNSPECIFIED, data,
                             out_len);
 
         qtest_send(chr, "OK\n");

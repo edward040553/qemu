@@ -10,7 +10,7 @@
 #include "qemu/plugin.h"
 #include "hw/core/irq.h"
 
-bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+bool tricore_legacy_interrupt(CPUState *cs, int interrupt_request)
 {
     TriCoreCPU *cpu = TRICORE_CPU(cs);
     CPUTriCoreState *env = &cpu->env;
@@ -19,7 +19,7 @@ bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
     uint64_t old_pc;
 
     if (interrupt_request & CPU_INTERRUPT_NMI) {
-        HELPER(raise_exception_sync)(env, TRAPC_NMI, TIN7_NMI);
+        tricore_raise_exception(env, TRAPC_NMI, TIN7_NMI, 0);
     }
     if (!(interrupt_request & CPU_INTERRUPT_HARD) ||
         !icr_get_ie(env) || priority <= icr_get_ccpn(env)) {
@@ -28,14 +28,14 @@ bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 
     old_fcx = env->FCX;
     if (!(old_fcx & 0xfffff)) {
-        HELPER(raise_exception_sync)(env, TRAPC_CTX_MNG, TIN3_FCU);
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCU, 0);
     }
     old_pc = env->PC;
     old_ie = icr_get_ie(env);
     old_priority = icr_get_ccpn(env);
     ea = ((old_fcx & 0xf0000) << 12) | ((old_fcx & 0xffff) << 6);
     next_fcx = cpu_ldl_le_data(env, ea);
-    tricore_save_context_upper(env, ea);
+    tricore_save_context_upper(env, ea, 0);
     env->FCX = next_fcx;
     env->PCXI = old_fcx & 0xfffff;
     pcxi_set_ul(env, 1);

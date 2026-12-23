@@ -23,3 +23,5 @@ system_ss.add(when: 'CONFIG_CADENCE_GPIO', if_true: files('cadence_gpio.c'))
 system_ss.add(when: 'CONFIG_ALLWINNER_GPIO', if_true: files('allwinner-gpio.c'))
 
 system_ss.add(when: 'CONFIG_TRICORE_PORT', if_true: files('tricore_port.c'))
+specific_ss.add(when: 'CONFIG_TC4DX_SOC', if_true: files('tc4x_port.c'))
+specific_ss.add(when: 'CONFIG_TC4DX_SOC', if_true: files('nca9539.c'))

@@ -21,6 +21,7 @@
 #include "qobject/qdict.h"
 #include "qobject/qlist.h"
 #include "libqmp.h"
+#include "exec/memattrs.h"
 
 typedef struct QTestState QTestState;
 
@@ -651,6 +652,25 @@ uint32_t qtest_readl(QTestState *s, uint64_t addr);
  * Returns: Value read.
  */
 uint64_t qtest_readq(QTestState *s, uint64_t addr);
+
+/**
+ * qtest_read_attrs:
+ * @s: QTest instance.
+ * @addr: Guest physical address.
+ * @size: Scalar width in bytes (1, 2, 4 or 8).
+ * @attrs: Explicit bus transaction attributes.
+ * @value: Scalar read result in target byte order.
+ *
+ * Performs a memory transaction without advancing virtual time or executing
+ * a guest instruction. Returns its MemTxResult, including access failures.
+ */
+MemTxResult qtest_read_attrs(QTestState *s, uint64_t addr, unsigned size,
+                            MemTxAttrs attrs, uint64_t *value);
+
+/* Scalar write with the same explicit transaction attributes as read_attrs.
+ * Returns the bus result without executing guest instructions. */
+MemTxResult qtest_write_attrs(QTestState *s, uint64_t addr, unsigned size,
+                             MemTxAttrs attrs, uint64_t value);
 
 /**
  * qtest_memread:

@@ -70,6 +70,8 @@ QEMU_BUILD_BUG_ON(QEMU_CAN_EFF_FLAG != CAN_EFF_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_RTR_FLAG != CAN_RTR_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_ERR_FLAG != CAN_ERR_FLAG);
 QEMU_BUILD_BUG_ON(QEMU_CAN_INV_FILTER != CAN_INV_FILTER);
+QEMU_BUILD_BUG_ON(QEMU_CAN_FRMF_BRS != CANFD_BRS);
+QEMU_BUILD_BUG_ON(QEMU_CAN_FRMF_ESI != CANFD_ESI);
 QEMU_BUILD_BUG_ON(offsetof(qemu_can_frame, data)
                   != offsetof(struct can_frame, data));
 
@@ -105,12 +107,18 @@ static void can_host_socketcan_read(void *opaque)
         return;
     }
 
-    if (!ch->bus_client.fd_mode) {
+    if (c->bufcnt == CANFD_MTU && ch->bus_client.fd_mode &&
+        c->buf[0].can_dlc <= 64) {
+        /* SocketCAN's FD length is bytes, as for other QEMU CAN clients.
+         * Strip Linux-only flags such as CANFD_FDF, not BRS/ESI.
+         */
+        c->buf[0].flags = (c->buf[0].flags & (CANFD_BRS | CANFD_ESI)) |
+                          QEMU_CAN_FRMF_TYPE_FD;
+    } else if (c->bufcnt == CAN_MTU && c->buf[0].can_dlc <= 8) {
         c->buf[0].flags = 0;
     } else {
-        if (c->bufcnt > CAN_MTU) {
-            c->buf[0].flags |= QEMU_CAN_FRMF_TYPE_FD;
-        }
+        warn_report("[cansocketcan]: invalid frame length");
+        return;
     }
 
     can_bus_client_send(&ch->bus_client, c->buf, 1);
@@ -133,21 +141,29 @@ static ssize_t can_host_socketcan_receive(CanBusClientState *client,
 
     size_t len;
     int res;
+    qemu_can_frame wire = { 0 };
 
-    if (c->fd < 0) {
+    if (c->fd < 0 || !frames_cnt) {
         return -1;
     }
+    wire.can_id = frames->can_id;
+    wire.can_dlc = frames->can_dlc;
+    wire.flags = frames->flags;
     if (frames->flags & QEMU_CAN_FRMF_TYPE_FD) {
         if (!ch->bus_client.fd_mode) {
             return 0;
         }
         len = CANFD_MTU;
+        wire.flags &= CANFD_BRS | CANFD_ESI;
+        wire.can_dlc = MIN(wire.can_dlc, 64);
     } else {
         len = CAN_MTU;
-
+        wire.flags = 0;
+        wire.can_dlc = MIN(wire.can_dlc, 8);
     }
 
-    res = write(c->fd, frames, len);
+    memcpy(wire.data, frames->data, wire.can_dlc);
+    res = write(c->fd, &wire, len);
 
     if (!res) {
         warn_report("[cansocketcan]: write message to host returns zero");
@@ -319,19 +335,11 @@ static void can_host_socketcan_class_init(ObjectClass *klass,
     chc->disconnect = can_host_socketcan_disconnect;
 }
 
-static void can_host_socketcan_finalize(Object *obj)
-{
-    CanHostSocketCAN *c = CAN_HOST_SOCKETCAN(obj);
-
-    g_free(c->ifname);
-}
-
 static const TypeInfo can_host_socketcan_info = {
     .parent = TYPE_CAN_HOST,
     .name = TYPE_CAN_HOST_SOCKETCAN,
     .instance_size = sizeof(CanHostSocketCAN),
     .instance_init = can_host_socketcan_instance_init,
-    .instance_finalize = can_host_socketcan_finalize,
     .class_init = can_host_socketcan_class_init,
 };
 

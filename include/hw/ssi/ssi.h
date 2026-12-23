@@ -41,6 +41,9 @@ struct SSIPeripheralClass {
      * See ssi_transfer().
      */
     uint32_t (*transfer)(SSIPeripheral *dev, uint32_t val);
+    /* Optional word-oriented transfer for controllers that already assemble a
+     * complete SPI word. Byte-oriented peripherals leave this NULL. */
+    uint32_t (*transfer_word)(SSIPeripheral *dev, uint32_t val);
     /* called when the CS line changes. Optional, devices only need to implement
      * this if they have side effects associated with the cs line (beyond
      * tristating the txrx lines).
@@ -125,6 +128,7 @@ SSIBus *ssi_create_bus(DeviceState *parent, const char *name);
  * Return: word value received
  */
 uint32_t ssi_transfer(SSIBus *bus, uint32_t val);
+bool ssi_transfer_word(SSIBus *bus, uint32_t val, uint32_t *received);
 
 DeviceState *ssi_get_cs(SSIBus *bus, uint8_t cs_index);
 

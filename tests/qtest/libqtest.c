@@ -1380,6 +1380,42 @@ uint64_t qtest_readq(QTestState *s, uint64_t addr)
     return qtest_read(s, "readq", addr);
 }
 
+MemTxResult qtest_read_attrs(QTestState *s, uint64_t addr, unsigned size,
+                            MemTxAttrs attrs, uint64_t *value)
+{
+    gchar **args;
+    uint64_t result;
+
+    g_assert(size == 1 || size == 2 || size == 4 || size == 8);
+    qtest_sendf(s, "read-attrs 0x%" PRIx64 " %u %u %u %u %u %u %u %u %u %u\n",
+                addr, size, attrs.requester_id, attrs.user, attrs.secure,
+                attrs.pid, attrs.debug, attrs.space, attrs.memory,
+                attrs.address_type, attrs.unspecified);
+    args = qtest_rsp_args(s, 3);
+    g_assert_cmpint(qemu_strtou64(args[1], NULL, 0, value), ==, 0);
+    g_assert_cmpint(qemu_strtou64(args[2], NULL, 0, &result), ==, 0);
+    g_strfreev(args);
+    return result;
+}
+
+MemTxResult qtest_write_attrs(QTestState *s, uint64_t addr, unsigned size,
+                             MemTxAttrs attrs, uint64_t value)
+{
+    gchar **args;
+    uint64_t result;
+
+    g_assert(size == 1 || size == 2 || size == 4 || size == 8);
+    qtest_sendf(s, "write-attrs 0x%" PRIx64
+                " %u %u %u %u %u %u %u %u %u %u 0x%" PRIx64 "\n",
+                addr, size, attrs.requester_id, attrs.user, attrs.secure,
+                attrs.pid, attrs.debug, attrs.space, attrs.memory,
+                attrs.address_type, attrs.unspecified, value);
+    args = qtest_rsp_args(s, 2);
+    g_assert_cmpint(qemu_strtou64(args[1], NULL, 0, &result), ==, 0);
+    g_strfreev(args);
+    return result;
+}
+
 static int hex2nib(char ch)
 {
     if (ch >= '0' && ch <= '9') {

@@ -15,100 +15,417 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
-#include "cpu.h"
-#include "qemu/host-utils.h"
-#include "exec/helper-proto.h"
-#include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
+#include "hw/intc/tc4x_ir.h"
+#include "system/tc4x_timeline.h"
+#include "exec/icount.h"
+#include "cpu.h"
+#include "fields.h"
+#include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "system/tc4x_irq_window_diag.h"
+#include "exec/cpu-common.h"
+#include "exec/translation-block.h"
+#include "exec/target_page.h"
+#include "qemu/log.h"
+#include "qemu/host-utils.h"
+#include "exec/cpu-interrupt.h"
+#include "exec/helper-proto.h"
+#include "accel/tcg/internal-common.h"
+#include "accel/tcg/cpu-ldst.h"
+#include "accel/tcg/probe.h"
+#include "accel/tcg/cpu-mmu-index.h"
 #include "qemu/plugin.h"
+#include "qemu/typedefs.h"
 #include <zlib.h> /* for crc32 */
 
+static uint32_t call_trace_targets[8];
+static unsigned call_trace_target_count;
+static bool ret_context_rw;
+
+#define TIMELINE_EXCEPTION_DEPTH 64
+typedef struct TimelineExceptionFrame {
+    uint64_t token;
+    uint32_t frame;
+    unsigned source;
+    bool irq;
+} TimelineExceptionFrame;
+static TimelineExceptionFrame
+    timeline_exception_frames[8][TIMELINE_EXCEPTION_DEPTH];
+static unsigned timeline_exception_depth[8];
+static uint64_t timeline_exception_token;
+
+/* Isolated host scheduling experiment. Only the current QEMU CPU thread
+ * changes policy; guest interrupt priorities and clocks remain untouched.
+ * A per-interrupt CPU-time budget bounds elevated execution. */
+#ifdef __linux__
+#include <pthread.h>
+#include <sched.h>
+typedef struct IrqRtLocal {
+    bool initialized, enabled, in_irq, elevated, limited;
+    bool request_valid;
+    unsigned request_source, request_owner;
+    int policy;
+    struct sched_param param;
+    int64_t started, budget;
+    uint64_t sequence;
+    unsigned owner;
+    uint32_t mask;
+} IrqRtLocal;
+static __thread IrqRtLocal irq_rt;
+static uint64_t irq_rt_boosts[8], irq_rt_limits[8], irq_rt_restores[8];
+static gsize irq_rt_dump_registered;
+static bool irq_rt_at_entry, irq_rt_entry_probe, irq_rt_request_only;
+static bool irq_rt_stm_only;
+static uint64_t irq_rt_request_closes[8];
+static unsigned irq_rt_entry_seen[8];
+static void irq_rt_update(CPUTriCoreState *env);
+
+static void __attribute__((constructor)) irq_rt_entry_init(void)
+{
+    irq_rt_at_entry = getenv("TC4X_IRQ_RT_ENTRY") != NULL;
+    irq_rt_entry_probe = getenv("TC4X_IRQ_RT_ENTRY_PROBE") != NULL;
+    irq_rt_request_only = getenv("TC4X_IRQ_RT_REQUEST") != NULL;
+    irq_rt_stm_only = getenv("TC4X_IRQ_RT_STM_ONLY") != NULL;
+}
+
+static void irq_rt_dump(void)
+{
+    for (unsigned i = 0; i < 8; i++) {
+        fprintf(stderr, "IRQRT cpu=%u boosts=%" PRIu64 " limits=%" PRIu64
+                " restores=%" PRIu64 "\n", i,
+                qatomic_read(&irq_rt_boosts[i]),
+                qatomic_read(&irq_rt_limits[i]),
+                qatomic_read(&irq_rt_restores[i]));
+        if (irq_rt_request_only) {
+            fprintf(stderr, "IRQREQUEST cpu=%u closes=%" PRIu64 "\n",
+                    i, qatomic_read(&irq_rt_request_closes[i]));
+        }
+    }
+}
+
+static int64_t irq_rt_thread_ns(void)
+{
+    struct timespec t;
+    int rc = clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    assert(rc == 0);
+    return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static void irq_rt_restore(CPUTriCoreState *env)
+{
+    unsigned index = env_cpu(env)->cpu_index;
+    if (irq_rt.elevated) {
+        tc4x_irq_window_event(14, irq_rt.request_source);
+        int rc = pthread_setschedparam(pthread_self(), irq_rt.policy,
+                                      &irq_rt.param);
+        assert(rc == 0);
+        irq_rt.elevated = false;
+        if (index < 8) { qatomic_inc(&irq_rt_restores[index]); }
+    }
+}
+
+/* A host scheduling hint only: acknowledge opens the request window;
+ * the owning CPU's matching SRC.CLRR closes it. The architectural request
+ * is still cleared by the original router path, even when already pending. */
+void tricore_diagnostic_irq_request_begin(CPUTriCoreState *env, unsigned source)
+{
+    if (irq_rt_request_only) {
+        TC4xIRState *ir = TRICORE_CPU(env_cpu(env))->ir;
+        /* TC4x SoC wires STM VM1 SR2/SR3 to 10/11 + 16 * core (0..5).
+         * This optional host policy filter selects hardware timer sources,
+         * regardless of their configured TOS; never match guest PCs. */
+        bool stm = ir && ir->tc4x_mode && source < 96 &&
+                   ((source & 15) == 10 || (source & 15) == 11);
+        irq_rt.request_valid = !irq_rt_stm_only || stm;
+        irq_rt.request_owner = env_cpu(env)->cpu_index;
+        irq_rt.request_source = source;
+    }
+}
+
+void tricore_diagnostic_irq_request_end(CPUTriCoreState *env, unsigned source)
+{
+    unsigned index = env_cpu(env)->cpu_index;
+    if (irq_rt_request_only && irq_rt.request_valid &&
+        irq_rt.request_owner == index && irq_rt.request_source == source) {
+        irq_rt.request_valid = false;
+        irq_rt_restore(env);
+        irq_rt.limited = true;
+        if (index < 8) { qatomic_inc(&irq_rt_request_closes[index]); }
+    }
+}
+
+/* Temporary cpu_exec exit restores host policy. Reentry may protect the
+ * remainder of the same request, using its original CPU-time budget. */
+void tricore_diagnostic_irq_rt_enter(CPUTriCoreState *env)
+{
+    tc4x_irq_window_event(17, (irq_rt.request_valid ? 4 : 0) |
+                            (irq_rt.limited ? 2 : 0) | irq_rt.elevated);
+    if (irq_rt_request_only && irq_rt.request_valid) { irq_rt_update(env); }
+}
+
+void tricore_diagnostic_irq_rt_exit(CPUTriCoreState *env)
+{
+    tc4x_irq_window_event(16, (irq_rt.request_valid ? 4 : 0) |
+                            (irq_rt.limited ? 2 : 0) | irq_rt.elevated);
+    irq_rt_restore(env);
+
+}
+
+/* CCPN can be nonzero in ordinary critical sections. Only actual
+ * interrupt entry opens a scheduling budget; return/trap closes it.
+ * Nested IRQs get their own bounded budget. Returning conservatively
+ * drops the boost even if the interrupted context was another ISR. */
+void tricore_diagnostic_irq_rt_boundary(CPUTriCoreState *env, bool entry)
+{
+    tc4x_irq_window_event(18, entry);
+    env->diagnostic_irq_rt_active = entry;
+    if (entry) {
+        unsigned index = env_cpu(env)->cpu_index;
+        env->diagnostic_irq_rt_sequence++;
+        /* Protect the first guest ISR instruction too. The periodic assist
+         * may otherwise run only after the vulnerable STM read/write window.
+         * Original CPU-time budget and return/trap/pause restoration apply. */
+        if (irq_rt_at_entry) {
+            irq_rt_update(env);
+        }
+        if (irq_rt_entry_probe && index < 8 &&
+            qatomic_cmpxchg(&irq_rt_entry_seen[index], 0, 1) == 0) {
+            int policy;
+            struct sched_param param;
+            int rc = pthread_getschedparam(pthread_self(), &policy, &param);
+            assert(rc == 0);
+            fprintf(stderr, "IRQRTENTRY cpu=%u sequence=%" PRIu64
+                    " immediate=%u policy=%d priority=%d\n", index,
+                    env->diagnostic_irq_rt_sequence, irq_rt_at_entry,
+                    policy, param.sched_priority);
+        }
+    } else {
+        irq_rt.request_valid = false;
+        irq_rt_restore(env);
+        irq_rt.in_irq = false;
+        irq_rt.limited = false;
+    }
+}
+
+static void irq_rt_update(CPUTriCoreState *env)
+{
+    unsigned index = env_cpu(env)->cpu_index;
+    bool active = env->diagnostic_irq_rt_active &&
+        (!irq_rt_request_only || (irq_rt.request_valid &&
+                                 irq_rt.request_owner == index));
+    int64_t now;
+
+    if (!irq_rt.initialized) {
+        const char *budget = getenv("TC4X_IRQ_RT_NS");
+        const char *mask = getenv("TC4X_IRQ_RT_MASK");
+        irq_rt.initialized = true;
+        irq_rt.enabled = getenv("TC4X_IRQ_RT") != NULL;
+        /* The new request scope requires a real-time helper cadence to
+         * enforce its CPU budget. Never boost with icount or without the
+         * per-TB assistance hook, which would leave an endless ISR unbounded. */
+        if (irq_rt_request_only &&
+            (icount_enabled() || !getenv("TC4X_TIMER_ASSIST"))) {
+            irq_rt.enabled = false;
+        }
+        irq_rt.mask = mask ? g_ascii_strtoull(mask, NULL, 0) & 0xff : 0xff;
+        irq_rt.budget = budget ? MAX(1000, MIN(200000000,
+            g_ascii_strtoll(budget, NULL, 10))) : 200000;
+        if (irq_rt.enabled) {
+            int rc = pthread_getschedparam(pthread_self(), &irq_rt.policy,
+                                          &irq_rt.param);
+            assert(rc == 0);
+            if (g_once_init_enter(&irq_rt_dump_registered)) {
+                atexit(irq_rt_dump);
+                g_once_init_leave(&irq_rt_dump_registered, 1);
+            }
+        }
+    }
+    if (!irq_rt.enabled || index >= 8) { return; }
+    /* Scope the isolated scheduling experiment to selected vCPUs. Check the
+     * current index even in round-robin TCG, where one thread owns many CPUs.
+     * Excluded CPUs must never inherit a preceding CPU's elevated policy. */
+    if (!(irq_rt.mask & (1u << index))) {
+        irq_rt_restore(env);
+        irq_rt.in_irq = false;
+        irq_rt.limited = false;
+        return;
+    }
+    if (!active) {
+        irq_rt_restore(env);
+        irq_rt.in_irq = false;
+        irq_rt.limited = false;
+        return;
+    }
+    if (irq_rt.owner != index ||
+        irq_rt.sequence != env->diagnostic_irq_rt_sequence) {
+        irq_rt_restore(env);
+        irq_rt.owner = index;
+        irq_rt.sequence = env->diagnostic_irq_rt_sequence;
+        irq_rt.in_irq = false;
+        irq_rt.limited = false;
+    }
+    if (irq_rt.limited) { return; }
+    now = irq_rt_thread_ns();
+    if (!irq_rt.in_irq) {
+        irq_rt.in_irq = true;
+        irq_rt.started = now;
+    } else if (now - irq_rt.started >= irq_rt.budget) {
+        tc4x_irq_window_event(15, now - irq_rt.started);
+        irq_rt_restore(env);
+        irq_rt.limited = true;
+        qatomic_inc(&irq_rt_limits[index]);
+        return;
+    }
+    if (!irq_rt.elevated) {
+        struct sched_param param = { .sched_priority = 1 };
+        int rc = pthread_setschedparam(pthread_self(), SCHED_RR, &param);
+        if (rc) {
+            fprintf(stderr, "IRQRT_ERROR cpu=%u error=%d\n", index, rc);
+            irq_rt.enabled = false;
+            return;
+        }
+        irq_rt.elevated = true;
+        tc4x_irq_window_event(13, irq_rt.request_source);
+        qatomic_inc(&irq_rt_boosts[index]);
+    }
+}
+#else
+void tricore_diagnostic_irq_request_begin(CPUTriCoreState *env, unsigned source) { }
+void tricore_diagnostic_irq_request_end(CPUTriCoreState *env, unsigned source) { }
+void tricore_diagnostic_irq_rt_enter(CPUTriCoreState *env) { }
+void tricore_diagnostic_irq_rt_exit(CPUTriCoreState *env) { }
+void tricore_diagnostic_irq_rt_boundary(CPUTriCoreState *env, bool entry) { }
+static void irq_rt_update(CPUTriCoreState *env) { }
+#endif
+
+
+/* TC4Dx UM 4.3.1.10: a quadword may require 1..3 SRI transactions;
+ * multi-transaction data accesses are not single-copy atomic as a whole.
+ * Preserve each naturally aligned doubleword/word transaction. 16-aligned
+ * RAM retains the stronger 128-bit guarantee. Never split MMIO/watchpoints
+ * or cross-page operands here; retain their exclusive fallback before I/O.
+ * The translator checks the complete operand before any writes. Standard
+ * softmmu stores retain APU, dirty/code invalidation and plugin handling.
+ */
+void HELPER(st_dd)(CPUTriCoreState *env, uint32_t addr,
+                  uint64_t lower, uint64_t upper)
+{
+    CPUState *cpu = env_cpu(env);
+    uintptr_t ra = GETPC();
+    int mmu_idx = cpu_mmu_index(cpu, false);
+
+    if (tcg_cflags_has(cpu, CF_PARALLEL) && !cpu_in_exclusive_context(cpu)) {
+        void *host = NULL;
+        int flags;
+
+        if ((addr & 3) ||
+            (addr & ~TARGET_PAGE_MASK) > TARGET_PAGE_SIZE - 16) {
+            cpu_loop_exit_atomic(cpu, ra);
+        }
+        flags = probe_access_flags(env, addr, 16, MMU_DATA_STORE, mmu_idx,
+                                   true, &host, ra);
+        if (flags || !host || (((uintptr_t)host ^ addr) & 15)) {
+            cpu_loop_exit_atomic(cpu, ra);
+        }
+        if (addr & 7) {
+            cpu_stl_le_data_ra(env, addr, (uint32_t)lower, ra);
+            cpu_stq_le_data_ra(env, addr + 4,
+                              (lower >> 32) | (upper << 32), ra);
+            cpu_stl_le_data_ra(env, addr + 12, upper >> 32, ra);
+        } else if (addr & 15) {
+            cpu_stq_le_data_ra(env, addr, lower, ra);
+            cpu_stq_le_data_ra(env, addr + 8, upper, ra);
+        } else {
+            cpu_st16_mmu(env, addr, int128_make128(lower, upper),
+                         make_memop_idx(MO_LE | MO_128 | MO_ALIGN_16,
+                                        mmu_idx), ra);
+        }
+        return;
+    }
+    cpu_stq_le_data_ra(env, addr, lower, ra);
+    cpu_stq_le_data_ra(env, addr + 8, upper, ra);
+}
+
+uint32_t HELPER(icr_read)(CPUTriCoreState *env)
+{
+    return tricore_cpu_icr_read(env);
+}
+
+
+
+/* Isolated 1009 ZCUP CPU0 trace. Each ring has one CPU writer. */
+static struct { int64_t ns; uint32_t pc, sp, a5, d2, d15, icr; } spi_return_ring[1024];
+static unsigned spi_return_count;
+static void spi_return_dump(void)
+{
+    unsigned n = spi_return_count;
+    for (unsigned i = n > 1024 ? n - 1024 : 0; i < n; i++) {
+        unsigned p = i % 1024;
+        fprintf(stderr, "SPIRETURN %u t=%" PRId64
+                " pc=%08x sp=%08x a5=%08x d2=%08x d15=%08x icr=%08x\n",
+                i, spi_return_ring[p].ns, spi_return_ring[p].pc,
+                spi_return_ring[p].sp, spi_return_ring[p].a5,
+                spi_return_ring[p].d2, spi_return_ring[p].d15, spi_return_ring[p].icr);
+    }
+}
+void HELPER(diagnostic_spi_return)(CPUTriCoreState *env, uint32_t pc)
+{
+    unsigned p;
+    if (env_cpu(env)->cpu_index != 0) { return; }
+    if (!spi_return_count) { atexit(spi_return_dump); }
+    p = spi_return_count % 1024;
+    spi_return_ring[p].ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    spi_return_ring[p].pc = pc; spi_return_ring[p].sp = env->gpr_a[10];
+    spi_return_ring[p].a5 = env->gpr_a[5]; spi_return_ring[p].d2 = env->gpr_d[2];
+    spi_return_ring[p].d15 = env->gpr_d[15];
+    spi_return_ring[p].icr = tricore_cpu_icr_read(env);
+    spi_return_count++;
+}
+
+/* Bounded image-specific diagnostic; not for maintained or released builds. */
+void HELPER(diagnostic_pointer)(CPUTriCoreState *env, uint32_t pc)
+{
+    static unsigned count;
+    uint32_t addr = pc < 0x80163000 ? env->gpr_a[12] : env->gpr_a[10];
+    uint32_t val = 0;
+    if (env_cpu(env)->cpu_index != 0 || count >= 1000) {
+        return;
+    }
+    if (addr >= 0x70000000 && addr <= 0x7003fff0) {
+        val = cpu_ldl_le_data_ra(env, addr, GETPC());
+    }
+    count++;
+    fprintf(stderr, "PTRTRACE pc=%08x sp=%08x addr=%08x mem=%08x A5=%08x A15=%08x D8=%08x D15=%08x\n",
+            pc, env->gpr_a[10], addr, val, env->gpr_a[5], env->gpr_a[15],
+            env->gpr_d[8], env->gpr_d[15]);
+}
 
 /* Exception helpers */
 
-static G_NORETURN
-void raise_exception_sync_internal(CPUTriCoreState *env, uint32_t class, int tin,
-                                   uintptr_t pc, uint32_t fcd_pc)
+G_NORETURN void tricore_raise_exception(CPUTriCoreState *env,
+                                      uint8_t tclass, uint8_t tin, uintptr_t pc)
 {
-    CPUState *cs = env_cpu(env);
-    uint64_t last_pc;
-
-    /* in case we come from a helper-call we need to restore the PC */
-    cpu_restore_state(cs, pc);
-    last_pc = env->PC;
-
-    /* Tin is loaded into d[15] */
-    env->gpr_d[15] = tin;
-
-    if (class == TRAPC_CTX_MNG && tin == TIN3_FCU) {
-        /* upper context cannot be saved, if the context list is empty */
-    } else {
-        HELPER(svucx)(env);
+    CPUState *cpu = env_cpu(env);
+    if (env->csa_access) {
+        /* TC1.8 Vol1 6.3.4: a failed implicit context save/restore cannot
+         * take an ordinary trap that would attempt another context save. */
+        tclass = TRAPC_CTX_MNG;
+        tin = TIN3_FCU;
     }
-
-    /* The return address in a[11] is updated */
-    if (class == TRAPC_CTX_MNG && tin == TIN3_FCD) {
+    env->csa_access = false;
+    cpu->exception_index = tclass;
+    env->tin = tin;
+    if (tricore_has_feature(env, TRICORE_FEATURE_18) &&
+        tclass == TRAPC_CTX_MNG && tin == TIN3_FCD) {
         env->SYSCON |= MASK_SYSCON_FCD_SF;
-        /* when we run out of CSAs after saving a context a FCD trap is taken
-           and the return address is the start of the trap handler which used
-           the last CSA */
-        env->gpr_a[11] = fcd_pc;
-    } else if (class == TRAPC_SYSCALL) {
-        env->gpr_a[11] = env->PC + 4;
-    } else {
-        env->gpr_a[11] = env->PC;
     }
-    /* The stack pointer in A[10] is set to the Interrupt Stack Pointer (ISP)
-       when the processor was not previously using the interrupt stack
-       (in case of PSW.IS = 0). The stack pointer bit is set for using the
-       interrupt stack: PSW.IS = 1. */
-    if ((env->PSW & MASK_PSW_IS) == 0) {
-        env->gpr_a[10] = env->ISP;
-    }
-    env->PSW |= MASK_PSW_IS;
-    /* The I/O mode is set to Supervisor mode, which means all permissions
-       are enabled: PSW.IO = 10 B .*/
-    env->PSW |= (2 << 10);
-
-    /*The current Protection Register Set is set to 0: PSW.PRS = 00 B .*/
-    env->PSW &= ~MASK_PSW_PRS;
-
-    /* The Call Depth Counter (CDC) is cleared, and the call depth limit is
-       set for 64: PSW.CDC = 0000000 B .*/
-    env->PSW &= ~MASK_PSW_CDC;
-
-    /* Call Depth Counter is enabled, PSW.CDE = 1. */
-    env->PSW |= MASK_PSW_CDE;
-
-    /* Write permission to global registers A[0], A[1], A[8], A[9] is
-       disabled: PSW.GW = 0. */
-    env->PSW &= ~MASK_PSW_GW;
-
-    /*The interrupt system is globally disabled: ICR.IE = 0. The ‘old’
-      ICR.IE and ICR.CCPN are saved */
-
-    /* PCXI.PIE = ICR.IE */
-    pcxi_set_pie(env, icr_get_ie(env));
-
-    /* PCXI.PCPN = ICR.CCPN */
-    pcxi_set_pcpn(env, icr_get_ccpn(env));
-    /* Update PC using the trap vector table */
-    env->PC = env->BTV | (class << 5);
-
-    qemu_plugin_vcpu_exception_cb(cs, last_pc);
-    cpu_loop_exit(cs);
+    cpu_loop_exit_restore(cpu, pc);
 }
 
-void HELPER(raise_exception_sync)(CPUTriCoreState *env, uint32_t class,
-                                 uint32_t tin)
+void HELPER(raise_exception)(CPUTriCoreState *env, uint32_t tclass, uint32_t tin)
 {
-    raise_exception_sync_internal(env, class, tin, 0, 0);
-}
-
-static void raise_exception_sync_helper(CPUTriCoreState *env, uint32_t class,
-                                        uint32_t tin, uintptr_t pc)
-{
-    raise_exception_sync_internal(env, class, tin, pc, 0);
+    tricore_raise_exception(env, tclass, tin, 0);
 }
 
 /* Addressing mode helper */
@@ -1608,7 +1925,7 @@ uint32_t HELPER(lt_hu)(uint32_t r1, uint32_t r2)
 }
 
 #define EXTREMA_H_B(name, op)                                 \
-uint32_t HELPER(name ##_b)(uint32_t r1, uint32_t r2)          \
+uint32_t HELPER(name ##_b)(uint32_t r1, uint32_t r2)         \
 {                                                             \
     int32_t i, extr_r1, extr_r2;                              \
     uint32_t ret = 0;                                         \
@@ -1622,7 +1939,7 @@ uint32_t HELPER(name ##_b)(uint32_t r1, uint32_t r2)          \
     return ret;                                               \
 }                                                             \
                                                               \
-uint32_t HELPER(name ##_bu)(uint32_t r1, uint32_t r2)         \
+uint32_t HELPER(name ##_bu)(uint32_t r1, uint32_t r2)        \
 {                                                             \
     int32_t i;                                                \
     uint32_t extr_r1, extr_r2;                                \
@@ -1637,7 +1954,7 @@ uint32_t HELPER(name ##_bu)(uint32_t r1, uint32_t r2)         \
     return ret;                                               \
 }                                                             \
                                                               \
-uint32_t HELPER(name ##_h)(uint32_t r1, uint32_t r2)          \
+uint32_t HELPER(name ##_h)(uint32_t r1, uint32_t r2)         \
 {                                                             \
     int32_t extr_r1, extr_r2;                                 \
     uint32_t ret = 0;                                         \
@@ -1655,7 +1972,7 @@ uint32_t HELPER(name ##_h)(uint32_t r1, uint32_t r2)          \
     return ret;                                               \
 }                                                             \
                                                               \
-uint32_t HELPER(name ##_hu)(uint32_t r1, uint32_t r2)         \
+uint32_t HELPER(name ##_hu)(uint32_t r1, uint32_t r2)        \
 {                                                             \
     uint32_t extr_r1, extr_r2;                                \
     uint32_t ret = 0;                                         \
@@ -1673,7 +1990,7 @@ uint32_t HELPER(name ##_hu)(uint32_t r1, uint32_t r2)         \
     return ret;                                               \
 }                                                             \
                                                               \
-uint64_t HELPER(ix##name)(uint64_t r1, uint32_t r2)           \
+uint64_t HELPER(ix##name)(uint64_t r1, uint32_t r2)            \
 {                                                             \
     int64_t r2l, r2h, r1hl;                                   \
     uint64_t ret = 0;                                         \
@@ -1695,7 +2012,7 @@ uint64_t HELPER(ix##name)(uint64_t r1, uint32_t r2)           \
     return ret;                                               \
 }                                                             \
                                                               \
-uint64_t HELPER(ix##name ##_u)(uint64_t r1, uint32_t r2)      \
+uint64_t HELPER(ix##name ##_u)(uint64_t r1, uint32_t r2)       \
 {                                                             \
     int64_t r2l, r2h, r1hl;                                   \
     uint64_t ret = 0;                                         \
@@ -2206,6 +2523,98 @@ uint64_t HELPER(divide_u)(CPUTriCoreState *env, uint32_t r1, uint32_t r2)
     return ((uint64_t)remainder << 32) | quotient;
 }
 
+uint64_t HELPER(divide64)(CPUTriCoreState *env, uint64_t r1, uint64_t r2)
+{
+    int64_t quotient, remainder;
+    int64_t dividend = (int64_t)r1;
+    int64_t divisor = (int64_t)r2;
+
+    if (divisor == 0) {
+        if (dividend >= 0) {
+            quotient = 0x7fffffffffffffff;
+            remainder = 0;
+        } else {
+            quotient = 0x8000000000000000;
+            remainder = 0;
+        }
+        env->PSW_USB_V = (1 << 31);
+    } else if ((divisor == 0xffffffffffffffff) && (dividend == 0x8000000000000000)) {
+        quotient = 0x7fffffffffffffff;
+        remainder = 0;
+        env->PSW_USB_V = (1 << 31);
+    } else {
+        remainder = dividend % divisor;
+        quotient = (dividend - remainder)/divisor;
+        env->PSW_USB_V = 0;
+    }
+    env->PSW_USB_SV |= env->PSW_USB_V;
+    env->PSW_USB_AV = 0;
+    return (uint64_t)quotient;
+}
+
+uint64_t HELPER(reminder64)(CPUTriCoreState *env, uint64_t r1, uint64_t r2)
+{
+    int64_t remainder;
+    int64_t dividend = (int64_t)r1;
+    int64_t divisor = (int64_t)r2;
+
+    if (divisor == 0) {
+        if (dividend >= 0) {
+            remainder = 0;
+        } else {
+            remainder = 0;
+        }
+        env->PSW_USB_V = (1 << 31);
+    } else if ((divisor == 0xffffffffffffffff) && (dividend == 0x8000000000000000)) {
+        remainder = 0;
+        env->PSW_USB_V = (1 << 31);
+    } else {
+        remainder = dividend % divisor;
+        env->PSW_USB_V = 0;
+    }
+    env->PSW_USB_SV |= env->PSW_USB_V;
+    env->PSW_USB_AV = 0;
+    return (uint64_t)remainder;
+}
+
+uint64_t HELPER(divide64_u)(CPUTriCoreState *env, uint64_t r1, uint64_t r2)
+{
+    uint64_t quotient, remainder;
+    uint64_t dividend = r1;
+    uint64_t divisor = r2;
+
+    if (divisor == 0) {
+        quotient = 0xffffffffffffffff;
+        remainder = 0;
+        env->PSW_USB_V = (1 << 31);
+    } else {
+        remainder = dividend % divisor;
+        quotient = (dividend - remainder)/divisor;
+        env->PSW_USB_V = 0;
+    }
+    env->PSW_USB_SV |= env->PSW_USB_V;
+    env->PSW_USB_AV = 0;
+    return (uint64_t)quotient;
+}
+
+uint64_t HELPER(reminder64_u)(CPUTriCoreState *env, uint64_t r1, uint64_t r2)
+{
+    uint64_t remainder;
+    uint64_t dividend = r1;
+    uint64_t divisor = r2;
+
+    if (divisor == 0) {
+        remainder = 0;
+        env->PSW_USB_V = (1 << 31);
+    } else {
+        remainder = dividend % divisor;
+        env->PSW_USB_V = 0;
+    }
+    env->PSW_USB_SV |= env->PSW_USB_V;
+    env->PSW_USB_AV = 0;
+    return (uint64_t)remainder;
+}
+
 uint64_t HELPER(mul_h)(uint32_t arg00, uint32_t arg01,
                       uint32_t arg10, uint32_t arg11, uint32_t n)
 {
@@ -2399,6 +2808,21 @@ uint32_t HELPER(shuffle)(uint32_t arg0, uint32_t arg1)
     return res;
 }
 
+uint64_t HELPER(mulp_b)(uint32_t arg0, uint32_t arg1)
+{
+    uint64_t res;
+    uint64_t tmp;
+    tmp=((arg0 & 0xFF) * (arg1 & 0xFF)) & 0xFFFF;
+    res=tmp;
+    tmp=(((arg0>>8) & 0xFF) * ((arg1>>8) & 0xFF)) & 0xFFFF;
+    res|=tmp<<16;
+    tmp=(((arg0>>16) & 0xFF) * ((arg1>>16) & 0xFF)) & 0xFFFF;
+    res|=tmp<<32;
+    tmp=(((arg0>>24) & 0xFF) * ((arg1>>24) & 0xFF)) & 0xFFFF;
+    res|=tmp<<48;
+    return res;
+}
+
 /* context save area (CSA) related helpers */
 
 static int cdc_increment(uint32_t *psw)
@@ -2450,106 +2874,369 @@ static bool cdc_zero(uint32_t *psw)
     return count == 0;
 }
 
-void tricore_save_context_upper(CPUTriCoreState *env, uint32_t ea)
+/* Only aligned TC4 contexts with ordinary RAM and no instrumentation
+ * can be copied directly. Probe non-faultingly: MMIO, SRI restrictions,
+ * watchpoints and plugin callbacks keep the original word access sequence.
+ * Clean/code pages retain word-wise dirty tracking and invalidation. */
+static void *context_ram(CPUTriCoreState *env, uint32_t ea,
+                         MMUAccessType access_type, uintptr_t retaddr)
 {
-    cpu_stl_le_data(env, ea, env->PCXI);
-    cpu_stl_le_data(env, ea + 4, psw_read(env));
-    cpu_stl_le_data(env, ea + 8, env->gpr_a[10]);
-    cpu_stl_le_data(env, ea + 12, env->gpr_a[11]);
-    cpu_stl_le_data(env, ea + 16, env->gpr_d[8]);
-    cpu_stl_le_data(env, ea + 20, env->gpr_d[9]);
-    cpu_stl_le_data(env, ea + 24, env->gpr_d[10]);
-    cpu_stl_le_data(env, ea + 28, env->gpr_d[11]);
-    cpu_stl_le_data(env, ea + 32, env->gpr_a[12]);
-    cpu_stl_le_data(env, ea + 36, env->gpr_a[13]);
-    cpu_stl_le_data(env, ea + 40, env->gpr_a[14]);
-    cpu_stl_le_data(env, ea + 44, env->gpr_a[15]);
-    cpu_stl_le_data(env, ea + 48, env->gpr_d[12]);
-    cpu_stl_le_data(env, ea + 52, env->gpr_d[13]);
-    cpu_stl_le_data(env, ea + 56, env->gpr_d[14]);
-    cpu_stl_le_data(env, ea + 60, env->gpr_d[15]);
+    void *host;
+    int flags;
+
+    if (!tricore_has_feature(env, TRICORE_FEATURE_18) || (ea & 63)) {
+        return NULL;
+    }
+    /*
+     * Probe once without applying the clean-page dirty side effect. Any
+     * special TLB state retains the original slow word-access sequence,
+     * including code invalidation on the first store to a clean page.
+     */
+    flags = probe_access_flags(
+        env, ea, 64, access_type, cpu_mmu_index(env_cpu(env), false), true,
+        &host, retaddr);
+    if (flags || !host) {
+        return NULL;
+    }
+    return host;
 }
 
-static void save_context_lower(CPUTriCoreState *env, uint32_t ea)
+static void store_context_upper_host(CPUTriCoreState *env, void *host,
+                                     uint32_t psw)
 {
-    cpu_stl_le_data(env, ea, env->PCXI);
-    cpu_stl_le_data(env, ea + 4, env->gpr_a[11]);
-    cpu_stl_le_data(env, ea + 8, env->gpr_a[2]);
-    cpu_stl_le_data(env, ea + 12, env->gpr_a[3]);
-    cpu_stl_le_data(env, ea + 16, env->gpr_d[0]);
-    cpu_stl_le_data(env, ea + 20, env->gpr_d[1]);
-    cpu_stl_le_data(env, ea + 24, env->gpr_d[2]);
-    cpu_stl_le_data(env, ea + 28, env->gpr_d[3]);
-    cpu_stl_le_data(env, ea + 32, env->gpr_a[4]);
-    cpu_stl_le_data(env, ea + 36, env->gpr_a[5]);
-    cpu_stl_le_data(env, ea + 40, env->gpr_a[6]);
-    cpu_stl_le_data(env, ea + 44, env->gpr_a[7]);
-    cpu_stl_le_data(env, ea + 48, env->gpr_d[4]);
-    cpu_stl_le_data(env, ea + 52, env->gpr_d[5]);
-    cpu_stl_le_data(env, ea + 56, env->gpr_d[6]);
-    cpu_stl_le_data(env, ea + 60, env->gpr_d[7]);
+#if !HOST_BIG_ENDIAN
+    const uint32_t context[16] = {
+        env->PCXI, psw, env->gpr_a[10], env->gpr_a[11],
+        env->gpr_d[8], env->gpr_d[9], env->gpr_d[10], env->gpr_d[11],
+        env->gpr_a[12], env->gpr_a[13], env->gpr_a[14], env->gpr_a[15],
+        env->gpr_d[12], env->gpr_d[13], env->gpr_d[14], env->gpr_d[15],
+    };
+
+    memcpy(host, context, sizeof(context));
+#else
+    stl_le_p(host, env->PCXI);
+    stl_le_p(host + 4, psw);
+    stl_le_p(host + 8, env->gpr_a[10]);
+    stl_le_p(host + 12, env->gpr_a[11]);
+    stl_le_p(host + 16, env->gpr_d[8]);
+    stl_le_p(host + 20, env->gpr_d[9]);
+    stl_le_p(host + 24, env->gpr_d[10]);
+    stl_le_p(host + 28, env->gpr_d[11]);
+    stl_le_p(host + 32, env->gpr_a[12]);
+    stl_le_p(host + 36, env->gpr_a[13]);
+    stl_le_p(host + 40, env->gpr_a[14]);
+    stl_le_p(host + 44, env->gpr_a[15]);
+    stl_le_p(host + 48, env->gpr_d[12]);
+    stl_le_p(host + 52, env->gpr_d[13]);
+    stl_le_p(host + 56, env->gpr_d[14]);
+    stl_le_p(host + 60, env->gpr_d[15]);
+#endif
 }
 
-static void restore_context_upper(CPUTriCoreState *env, uint32_t ea,
-                                  uint32_t *new_PCXI, uint32_t *new_PSW)
+static void store_context_upper_words(CPUTriCoreState *env, uint32_t ea,
+                                      uint32_t psw, uintptr_t retaddr)
 {
-    *new_PCXI = cpu_ldl_le_data(env, ea);
-    *new_PSW = cpu_ldl_le_data(env, ea + 4);
-    env->gpr_a[10] = cpu_ldl_le_data(env, ea + 8);
-    env->gpr_a[11] = cpu_ldl_le_data(env, ea + 12);
-    env->gpr_d[8]  = cpu_ldl_le_data(env, ea + 16);
-    env->gpr_d[9]  = cpu_ldl_le_data(env, ea + 20);
-    env->gpr_d[10] = cpu_ldl_le_data(env, ea + 24);
-    env->gpr_d[11] = cpu_ldl_le_data(env, ea + 28);
-    env->gpr_a[12] = cpu_ldl_le_data(env, ea + 32);
-    env->gpr_a[13] = cpu_ldl_le_data(env, ea + 36);
-    env->gpr_a[14] = cpu_ldl_le_data(env, ea + 40);
-    env->gpr_a[15] = cpu_ldl_le_data(env, ea + 44);
-    env->gpr_d[12] = cpu_ldl_le_data(env, ea + 48);
-    env->gpr_d[13] = cpu_ldl_le_data(env, ea + 52);
-    env->gpr_d[14] = cpu_ldl_le_data(env, ea + 56);
-    env->gpr_d[15] = cpu_ldl_le_data(env, ea + 60);
+    cpu_stl_le_data_ra(env, ea, env->PCXI, retaddr);
+    cpu_stl_le_data_ra(env, ea + 4, psw, retaddr);
+    cpu_stl_le_data_ra(env, ea + 8, env->gpr_a[10], retaddr);
+    cpu_stl_le_data_ra(env, ea + 12, env->gpr_a[11], retaddr);
+    cpu_stl_le_data_ra(env, ea + 16, env->gpr_d[8], retaddr);
+    cpu_stl_le_data_ra(env, ea + 20, env->gpr_d[9], retaddr);
+    cpu_stl_le_data_ra(env, ea + 24, env->gpr_d[10], retaddr);
+    cpu_stl_le_data_ra(env, ea + 28, env->gpr_d[11], retaddr);
+    cpu_stl_le_data_ra(env, ea + 32, env->gpr_a[12], retaddr);
+    cpu_stl_le_data_ra(env, ea + 36, env->gpr_a[13], retaddr);
+    cpu_stl_le_data_ra(env, ea + 40, env->gpr_a[14], retaddr);
+    cpu_stl_le_data_ra(env, ea + 44, env->gpr_a[15], retaddr);
+    cpu_stl_le_data_ra(env, ea + 48, env->gpr_d[12], retaddr);
+    cpu_stl_le_data_ra(env, ea + 52, env->gpr_d[13], retaddr);
+    cpu_stl_le_data_ra(env, ea + 56, env->gpr_d[14], retaddr);
+    cpu_stl_le_data_ra(env, ea + 60, env->gpr_d[15], retaddr);
 }
 
-static void restore_context_lower(CPUTriCoreState *env, uint32_t ea,
-                                  uint32_t *ra, uint32_t *pcxi)
+static void load_context_upper_host(CPUTriCoreState *env, void *host,
+                                    uint32_t *new_PCXI, uint32_t *new_PSW)
 {
-    *pcxi = cpu_ldl_le_data(env, ea);
-    *ra = cpu_ldl_le_data(env, ea + 4);
-    env->gpr_a[2] = cpu_ldl_le_data(env, ea + 8);
-    env->gpr_a[3] = cpu_ldl_le_data(env, ea + 12);
-    env->gpr_d[0] = cpu_ldl_le_data(env, ea + 16);
-    env->gpr_d[1] = cpu_ldl_le_data(env, ea + 20);
-    env->gpr_d[2] = cpu_ldl_le_data(env, ea + 24);
-    env->gpr_d[3] = cpu_ldl_le_data(env, ea + 28);
-    env->gpr_a[4] = cpu_ldl_le_data(env, ea + 32);
-    env->gpr_a[5] = cpu_ldl_le_data(env, ea + 36);
-    env->gpr_a[6] = cpu_ldl_le_data(env, ea + 40);
-    env->gpr_a[7] = cpu_ldl_le_data(env, ea + 44);
-    env->gpr_d[4] = cpu_ldl_le_data(env, ea + 48);
-    env->gpr_d[5] = cpu_ldl_le_data(env, ea + 52);
-    env->gpr_d[6] = cpu_ldl_le_data(env, ea + 56);
-    env->gpr_d[7] = cpu_ldl_le_data(env, ea + 60);
+#if !HOST_BIG_ENDIAN
+    uint32_t context[16];
+
+    memcpy(context, host, sizeof(context));
+    *new_PCXI = context[0];
+    *new_PSW = context[1];
+    env->gpr_a[10] = context[2];
+    env->gpr_a[11] = context[3];
+    env->gpr_d[8] = context[4];
+    env->gpr_d[9] = context[5];
+    env->gpr_d[10] = context[6];
+    env->gpr_d[11] = context[7];
+    env->gpr_a[12] = context[8];
+    env->gpr_a[13] = context[9];
+    env->gpr_a[14] = context[10];
+    env->gpr_a[15] = context[11];
+    env->gpr_d[12] = context[12];
+    env->gpr_d[13] = context[13];
+    env->gpr_d[14] = context[14];
+    env->gpr_d[15] = context[15];
+#else
+    *new_PCXI = ldl_le_p(host);
+    *new_PSW = ldl_le_p(host + 4);
+    env->gpr_a[10] = ldl_le_p(host + 8);
+    env->gpr_a[11] = ldl_le_p(host + 12);
+    env->gpr_d[8] = ldl_le_p(host + 16);
+    env->gpr_d[9] = ldl_le_p(host + 20);
+    env->gpr_d[10] = ldl_le_p(host + 24);
+    env->gpr_d[11] = ldl_le_p(host + 28);
+    env->gpr_a[12] = ldl_le_p(host + 32);
+    env->gpr_a[13] = ldl_le_p(host + 36);
+    env->gpr_a[14] = ldl_le_p(host + 40);
+    env->gpr_a[15] = ldl_le_p(host + 44);
+    env->gpr_d[12] = ldl_le_p(host + 48);
+    env->gpr_d[13] = ldl_le_p(host + 52);
+    env->gpr_d[14] = ldl_le_p(host + 56);
+    env->gpr_d[15] = ldl_le_p(host + 60);
+#endif
 }
 
-void HELPER(call)(CPUTriCoreState *env, uint32_t next_pc)
+static void save_context_upper_host(CPUTriCoreState *env, void *host)
+{
+    uint32_t psw = psw_read(env);
+    uint32_t saved_psw = psw;
+
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        saved_psw = (psw & ~(MASK_PSW_PRS | MASK_PSW_PRS2)) |
+                    ((env->PPRS & 3) << 12) | ((env->PPRS & 4) << 13);
+    }
+    store_context_upper_host(env, host, saved_psw);
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        env->PPRS = extract32(psw, 12, 2) | (extract32(psw, 15, 1) << 2);
+    }
+}
+
+static void store_context_upper(CPUTriCoreState *env, uint32_t ea, uint32_t psw,
+                                uintptr_t retaddr)
+{
+    void *host = context_ram(env, ea, MMU_DATA_STORE, retaddr);
+
+    if (host) {
+        store_context_upper_host(env, host, psw);
+        return;
+    }
+    store_context_upper_words(env, ea, psw, retaddr);
+}
+
+static void tricore_store_context_upper(CPUTriCoreState *env, uint32_t ea,
+                                        uintptr_t retaddr)
+{
+    /* STUCX stores the current PSW and does not update PPRS. */
+    store_context_upper(env, ea, psw_read(env), retaddr);
+}
+
+void tricore_save_context_upper(CPUTriCoreState *env, uint32_t ea,
+                                uintptr_t retaddr)
+{
+    void *host = context_ram(env, ea, MMU_DATA_STORE, retaddr);
+
+    if (host) {
+        save_context_upper_host(env, host);
+        return;
+    }
+
+    uint32_t psw = psw_read(env);
+    uint32_t saved_psw = psw;
+
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        saved_psw = (psw & ~(MASK_PSW_PRS | MASK_PSW_PRS2)) |
+                    ((env->PPRS & 3) << 12) | ((env->PPRS & 4) << 13);
+    }
+    store_context_upper_words(env, ea, saved_psw, retaddr);
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        env->PPRS = extract32(psw, 12, 2) | (extract32(psw, 15, 1) << 2);
+    }
+}
+
+static void tricore_store_context_lower(CPUTriCoreState *env, uint32_t ea,
+                                        uintptr_t retaddr)
+{
+    void *host = context_ram(env, ea, MMU_DATA_STORE, retaddr);
+
+    if (host) {
+#if !HOST_BIG_ENDIAN
+        const uint32_t context[16] = {
+            env->PCXI, env->gpr_a[11], env->gpr_a[2], env->gpr_a[3],
+            env->gpr_d[0], env->gpr_d[1], env->gpr_d[2], env->gpr_d[3],
+            env->gpr_a[4], env->gpr_a[5], env->gpr_a[6], env->gpr_a[7],
+            env->gpr_d[4], env->gpr_d[5], env->gpr_d[6], env->gpr_d[7],
+        };
+
+        memcpy(host, context, sizeof(context));
+#else
+        stl_le_p(host, env->PCXI);
+        stl_le_p(host + 4, env->gpr_a[11]);
+        stl_le_p(host + 8, env->gpr_a[2]);
+        stl_le_p(host + 12, env->gpr_a[3]);
+        stl_le_p(host + 16, env->gpr_d[0]);
+        stl_le_p(host + 20, env->gpr_d[1]);
+        stl_le_p(host + 24, env->gpr_d[2]);
+        stl_le_p(host + 28, env->gpr_d[3]);
+        stl_le_p(host + 32, env->gpr_a[4]);
+        stl_le_p(host + 36, env->gpr_a[5]);
+        stl_le_p(host + 40, env->gpr_a[6]);
+        stl_le_p(host + 44, env->gpr_a[7]);
+        stl_le_p(host + 48, env->gpr_d[4]);
+        stl_le_p(host + 52, env->gpr_d[5]);
+        stl_le_p(host + 56, env->gpr_d[6]);
+        stl_le_p(host + 60, env->gpr_d[7]);
+#endif
+        return;
+    }
+    cpu_stl_le_data_ra(env, ea, env->PCXI, retaddr);
+    cpu_stl_le_data_ra(env, ea + 4, env->gpr_a[11], retaddr);
+    cpu_stl_le_data_ra(env, ea + 8, env->gpr_a[2], retaddr);
+    cpu_stl_le_data_ra(env, ea + 12, env->gpr_a[3], retaddr);
+    cpu_stl_le_data_ra(env, ea + 16, env->gpr_d[0], retaddr);
+    cpu_stl_le_data_ra(env, ea + 20, env->gpr_d[1], retaddr);
+    cpu_stl_le_data_ra(env, ea + 24, env->gpr_d[2], retaddr);
+    cpu_stl_le_data_ra(env, ea + 28, env->gpr_d[3], retaddr);
+    cpu_stl_le_data_ra(env, ea + 32, env->gpr_a[4], retaddr);
+    cpu_stl_le_data_ra(env, ea + 36, env->gpr_a[5], retaddr);
+    cpu_stl_le_data_ra(env, ea + 40, env->gpr_a[6], retaddr);
+    cpu_stl_le_data_ra(env, ea + 44, env->gpr_a[7], retaddr);
+    cpu_stl_le_data_ra(env, ea + 48, env->gpr_d[4], retaddr);
+    cpu_stl_le_data_ra(env, ea + 52, env->gpr_d[5], retaddr);
+    cpu_stl_le_data_ra(env, ea + 56, env->gpr_d[6], retaddr);
+    cpu_stl_le_data_ra(env, ea + 60, env->gpr_d[7], retaddr);
+}
+
+static void tricore_load_context_upper(CPUTriCoreState *env, uint32_t ea,
+                                       uint32_t *new_PCXI, uint32_t *new_PSW,
+                                       uintptr_t retaddr)
+{
+    void *host = context_ram(env, ea, MMU_DATA_LOAD, retaddr);
+
+    if (host) {
+        load_context_upper_host(env, host, new_PCXI, new_PSW);
+        return;
+    }
+    *new_PCXI = cpu_ldl_le_data_ra(env, ea, retaddr);
+    *new_PSW = cpu_ldl_le_data_ra(env, ea + 4, retaddr);
+    env->gpr_a[10] = cpu_ldl_le_data_ra(env, ea + 8, retaddr);
+    env->gpr_a[11] = cpu_ldl_le_data_ra(env, ea + 12, retaddr);
+    env->gpr_d[8]  = cpu_ldl_le_data_ra(env, ea + 16, retaddr);
+    env->gpr_d[9]  = cpu_ldl_le_data_ra(env, ea + 20, retaddr);
+    env->gpr_d[10] = cpu_ldl_le_data_ra(env, ea + 24, retaddr);
+    env->gpr_d[11] = cpu_ldl_le_data_ra(env, ea + 28, retaddr);
+    env->gpr_a[12] = cpu_ldl_le_data_ra(env, ea + 32, retaddr);
+    env->gpr_a[13] = cpu_ldl_le_data_ra(env, ea + 36, retaddr);
+    env->gpr_a[14] = cpu_ldl_le_data_ra(env, ea + 40, retaddr);
+    env->gpr_a[15] = cpu_ldl_le_data_ra(env, ea + 44, retaddr);
+    env->gpr_d[12] = cpu_ldl_le_data_ra(env, ea + 48, retaddr);
+    env->gpr_d[13] = cpu_ldl_le_data_ra(env, ea + 52, retaddr);
+    env->gpr_d[14] = cpu_ldl_le_data_ra(env, ea + 56, retaddr);
+    env->gpr_d[15] = cpu_ldl_le_data_ra(env, ea + 60, retaddr);
+}
+
+static void tricore_load_context_lower(CPUTriCoreState *env, uint32_t ea,
+                                       uint32_t *ra, uint32_t *pcxi,
+                                       uintptr_t retaddr)
+{
+    void *host = context_ram(env, ea, MMU_DATA_LOAD, retaddr);
+
+    if (host) {
+#if !HOST_BIG_ENDIAN
+        uint32_t context[16];
+
+        memcpy(context, host, sizeof(context));
+        *pcxi = context[0];
+        *ra = context[1];
+        env->gpr_a[2] = context[2];
+        env->gpr_a[3] = context[3];
+        env->gpr_d[0] = context[4];
+        env->gpr_d[1] = context[5];
+        env->gpr_d[2] = context[6];
+        env->gpr_d[3] = context[7];
+        env->gpr_a[4] = context[8];
+        env->gpr_a[5] = context[9];
+        env->gpr_a[6] = context[10];
+        env->gpr_a[7] = context[11];
+        env->gpr_d[4] = context[12];
+        env->gpr_d[5] = context[13];
+        env->gpr_d[6] = context[14];
+        env->gpr_d[7] = context[15];
+#else
+        *pcxi = ldl_le_p(host);
+        *ra = ldl_le_p(host + 4);
+        env->gpr_a[2] = ldl_le_p(host + 8);
+        env->gpr_a[3] = ldl_le_p(host + 12);
+        env->gpr_d[0] = ldl_le_p(host + 16);
+        env->gpr_d[1] = ldl_le_p(host + 20);
+        env->gpr_d[2] = ldl_le_p(host + 24);
+        env->gpr_d[3] = ldl_le_p(host + 28);
+        env->gpr_a[4] = ldl_le_p(host + 32);
+        env->gpr_a[5] = ldl_le_p(host + 36);
+        env->gpr_a[6] = ldl_le_p(host + 40);
+        env->gpr_a[7] = ldl_le_p(host + 44);
+        env->gpr_d[4] = ldl_le_p(host + 48);
+        env->gpr_d[5] = ldl_le_p(host + 52);
+        env->gpr_d[6] = ldl_le_p(host + 56);
+        env->gpr_d[7] = ldl_le_p(host + 60);
+#endif
+        return;
+    }
+    *pcxi = cpu_ldl_le_data_ra(env, ea, retaddr);
+    *ra = cpu_ldl_le_data_ra(env, ea + 4, retaddr);
+    env->gpr_a[2] = cpu_ldl_le_data_ra(env, ea + 8, retaddr);
+    env->gpr_a[3] = cpu_ldl_le_data_ra(env, ea + 12, retaddr);
+    env->gpr_d[0] = cpu_ldl_le_data_ra(env, ea + 16, retaddr);
+    env->gpr_d[1] = cpu_ldl_le_data_ra(env, ea + 20, retaddr);
+    env->gpr_d[2] = cpu_ldl_le_data_ra(env, ea + 24, retaddr);
+    env->gpr_d[3] = cpu_ldl_le_data_ra(env, ea + 28, retaddr);
+    env->gpr_a[4] = cpu_ldl_le_data_ra(env, ea + 32, retaddr);
+    env->gpr_a[5] = cpu_ldl_le_data_ra(env, ea + 36, retaddr);
+    env->gpr_a[6] = cpu_ldl_le_data_ra(env, ea + 40, retaddr);
+    env->gpr_a[7] = cpu_ldl_le_data_ra(env, ea + 44, retaddr);
+    env->gpr_d[4] = cpu_ldl_le_data_ra(env, ea + 48, retaddr);
+    env->gpr_d[5] = cpu_ldl_le_data_ra(env, ea + 52, retaddr);
+    env->gpr_d[6] = cpu_ldl_le_data_ra(env, ea + 56, retaddr);
+    env->gpr_d[7] = cpu_ldl_le_data_ra(env, ea + 60, retaddr);
+}
+
+void HELPER(call)(CPUTriCoreState *env, uint32_t next_pc, uint32_t target_pc)
 {
     uint32_t tmp_FCX;
     uint32_t ea;
     uint32_t new_FCX;
     uint32_t psw;
+    uint32_t normalized_target = target_pc & ~1u;
 
-    psw = psw_read(env);
+    if (unlikely(call_trace_target_count)) {
+        for (unsigned i = 0; i < call_trace_target_count; i++) {
+            if (normalized_target == call_trace_targets[i] ||
+                (normalized_target ^ call_trace_targets[i]) == 0x20000000) {
+                fprintf(stderr, "CALLTRACE cpu=%u caller_pc=%08x next_pc=%08x"
+                        " target=%08x a10=%08x a15=%08x virt_ns=%"PRId64"\n",
+                        env_cpu(env)->cpu_index, env->PC, next_pc,
+                        normalized_target, env->gpr_a[10], env->gpr_a[15],
+                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                break;
+            }
+        }
+    }
+
+    /* CALL first needs only CDE/CDC control bits. The unchanged upper-CSA
+     * save below materializes current USB after setting CDE and before
+     * storing the old CDC. Trap entries retain their own full PSW save. */
+    psw = tricore_has_feature(env, TRICORE_FEATURE_18) ?
+          env->PSW : psw_read(env);
     /* if (FCX == 0) trap(FCU); */
     if (env->FCX == 0) {
         /* FCU trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
     /* if (PSW.CDE) then if (cdc_increment()) then trap(CDO); */
     if (psw & MASK_PSW_CDE) {
         if (cdc_increment(&psw)) {
             /* CDO trap */
-            raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CDO, GETPC());
+            tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CDO, GETPC());
         }
     }
     /* PSW.CDE = 1;*/
@@ -2567,11 +3254,22 @@ void HELPER(call)(CPUTriCoreState *env, uint32_t next_pc)
     ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
          ((env->FCX & MASK_FCX_FCXO) << 6);
     /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_le_data(env, ea);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    void *host = context_ram(env, ea, MMU_DATA_STORE, GETPC());
+    if (host) {
+        new_FCX = ldl_le_p(host);
+    } else {
+        new_FCX = cpu_ldl_le_data_ra(env, ea, GETPC());
+    }
     /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
                            A[12], A[13], A[14], A[15], D[12], D[13], D[14],
                            D[15]}; */
-    tricore_save_context_upper(env, ea);
+    if (host) {
+        save_context_upper_host(env, host);
+    } else {
+        tricore_save_context_upper(env, ea, GETPC());
+    }
+    env->csa_access = false;
 
     /* PCXI.PCPN = ICR.CCPN; */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
@@ -2587,12 +3285,16 @@ void HELPER(call)(CPUTriCoreState *env, uint32_t next_pc)
     /* A[11] = next_pc[31: 0]; */
     env->gpr_a[11] = next_pc;
 
+    /* The call completes before FCD, including the destination and PSW. */
+    /* Only CDE/CDC change here. FPU_RM and protection attributes remain
+     * unchanged; the lazy USB fields remain authoritative. */
+    env->PSW = psw;
+    env->PC = target_pc & ~1u;
     /* if (tmp_FCX == LCX) trap(FCD);*/
     if (tmp_FCX == env->LCX) {
         /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCD, 0);
     }
-    psw_write(env, psw);
 }
 
 void HELPER(ret)(CPUTriCoreState *env)
@@ -2601,29 +3303,30 @@ void HELPER(ret)(CPUTriCoreState *env)
     uint32_t new_PCXI;
     uint32_t new_PSW, psw;
 
-    psw = psw_read(env);
+    /* TC1.8 RET uses only current CDE/CDC and PSW[25:24]. USB comes
+     * entirely from the upper CSA below. Keep the current lazy USB cache
+     * intact: any trap still materializes it when saving the trap context.
+     * No permission, PSW write, context access or fault check is skipped. */
+    psw = tricore_has_feature(env, TRICORE_FEATURE_18) ?
+          env->PSW : psw_read(env);
      /* if (PSW.CDE) then if (cdc_decrement()) then trap(CDU);*/
     if (psw & MASK_PSW_CDE) {
         if (cdc_decrement(&psw)) {
             /* CDU trap */
-            psw_write(env, psw);
-            raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CDU, GETPC());
+            tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CDU, GETPC());
         }
     }
     /*   if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* CSU trap */
-        psw_write(env, psw);
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
     }
     /* if (PCXI.UL == 0) then trap(CTYP); */
     if (pcxi_get_ul(env) == 0) {
         /* CTYP trap */
-        cdc_increment(&psw); /* restore to the start of helper */
-        psw_write(env, psw);
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
-    /* PC = {A11 [31: 1], 1’b0}; */
+    /* PC = {A11 [31: 1], 1鈥檅0}; */
     env->PC = env->gpr_a[11] & 0xfffffffe;
 
     /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
@@ -2631,15 +3334,32 @@ void HELPER(ret)(CPUTriCoreState *env)
          (pcxi_get_pcxo(env) << 6);
     /* {new_PCXI, new_PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
         A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
-    /* M(EA, word) = FCX; */
-    cpu_stl_le_data(env, ea, env->FCX);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    void *host = ret_context_rw ?
+        context_ram(env, ea, MMU_DATA_STORE, GETPC()) : NULL;
+    if (host) {
+        load_context_upper_host(env, host, &new_PCXI, &new_PSW);
+        stl_le_p(host, env->FCX);
+    } else {
+        tricore_load_context_upper(env, ea, &new_PCXI, &new_PSW, GETPC());
+        /* M(EA, word) = FCX; */
+        cpu_stl_le_data_ra(env, ea, env->FCX, GETPC());
+    }
+    env->csa_access = false;
     /* FCX[19: 0] = PCXI[19: 0]; */
     env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
     /* PCXI = new_PCXI; */
     env->PCXI = new_PCXI;
 
-    if (tricore_has_feature(env, TRICORE_FEATURE_131)) {
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        /* PSW = {csa_PSW[31:26], PSW[25:24], csa_PSW[23:16], PPRS[2], csa_PSW[14], PPRS[1:0], csa_PSW[11:0]}; */
+        psw_write(env, (new_PSW & 0xFCFF4FFF) | (psw & (0x3000000)) |
+                           (tricore_field_get(env->PPRS, 0x4) << 15) |
+                           (tricore_field_get(env->PPRS, 0x3) << 12));
+        /* PPRS = {csa_PSW.PRS[2], csa_PSW.PRS[1:0]}; */
+        env->PPRS = (tricore_field_get(new_PSW, MASK_PSW_PRS2) << 2) |
+                    tricore_field_get(new_PSW, MASK_PSW_PRS);
+    } else if (tricore_has_feature(env, TRICORE_FEATURE_131)) {
         /* PSW = {new_PSW[31:26], PSW[25:24], new_PSW[23:0]}; */
         psw_write(env, (new_PSW & ~(0x3000000)) + (psw & (0x3000000)));
     } else { /* TRICORE_FEATURE_13 only */
@@ -2648,7 +3368,7 @@ void HELPER(ret)(CPUTriCoreState *env)
     }
 }
 
-void HELPER(bisr)(CPUTriCoreState *env, uint32_t const9)
+void HELPER(bisr)(CPUTriCoreState *env, uint32_t const9, uint32_t next_pc)
 {
     uint32_t tmp_FCX;
     uint32_t ea;
@@ -2656,17 +3376,19 @@ void HELPER(bisr)(CPUTriCoreState *env, uint32_t const9)
 
     if (env->FCX == 0) {
         /* FCU trap */
-       raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
+       tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
 
     tmp_FCX = env->FCX;
     ea = ((env->FCX & 0xf0000) << 12) + ((env->FCX & 0xffff) << 6);
 
     /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_le_data(env, ea);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    new_FCX = cpu_ldl_le_data_ra(env, ea, GETPC());
     /* M(EA, 16 * word) = {PCXI, A[11], A[2], A[3], D[0], D[1], D[2], D[3], A[4]
                            , A[5], A[6], A[7], D[4], D[5], D[6], D[7]}; */
-    save_context_lower(env, ea);
+    tricore_store_context_lower(env, ea, GETPC());
+    env->csa_access = false;
 
 
     /* PCXI.PCPN = ICR.CCPN */
@@ -2688,29 +3410,32 @@ void HELPER(bisr)(CPUTriCoreState *env, uint32_t const9)
 
     if (tmp_FCX == env->LCX) {
         /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
+        env->PC = next_pc;
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCD, 0);
     }
 }
 
 void HELPER(rfe)(CPUTriCoreState *env)
 {
+    uint32_t task_return_frame = env->PCXI & 0xfffff;
+    tricore_diagnostic_irq_rt_boundary(env, false);
     uint32_t ea;
     uint32_t new_PCXI;
     uint32_t new_PSW;
     /* if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* raise csu trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
     }
     /* if (PCXI.UL == 0) then trap(CTYP); */
     if (pcxi_get_ul(env) == 0) {
         /* raise CTYP trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
     /* if (!cdc_zero() AND PSW.CDE) then trap(NEST); */
     if (!cdc_zero(&(env->PSW)) && (env->PSW & MASK_PSW_CDE)) {
         /* raise NEST trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_NEST, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_NEST, GETPC());
     }
     env->PC = env->gpr_a[11] & ~0x1;
     /* ICR.IE = PCXI.PIE; */
@@ -2725,15 +3450,99 @@ void HELPER(rfe)(CPUTriCoreState *env)
 
     /*{new_PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12],
       A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_upper(env, ea, &new_PCXI, &new_PSW);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    tricore_load_context_upper(env, ea, &new_PCXI, &new_PSW, GETPC());
     /* M(EA, word) = FCX;*/
-    cpu_stl_le_data(env, ea, env->FCX);
+    cpu_stl_le_data_ra(env, ea, env->FCX, GETPC());
+    env->csa_access = false;
     /* FCX[19: 0] = PCXI[19: 0]; */
     env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
     /* PCXI = new_PCXI; */
     env->PCXI = new_PCXI;
     /* write psw */
-    psw_write(env, new_PSW);
+    if (tricore_has_feature(env, TRICORE_FEATURE_18)) {
+        /* PSW = {csa_PSW[31:16], PPRS[2], csa_PSW[14], PPRS[1:0],
+         * csa_PSW[11:0]}; */
+        psw_write(env, (new_PSW & 0xFFFF4FFF) |
+                           (tricore_field_get(env->PPRS, 0x4) << 15) |
+                           (tricore_field_get(env->PPRS, 0x3) << 12));
+        /* PPRS = {csa_PSW.PRS[2], csa_PSW.PRS[1:0]}; */
+        env->PPRS = (tricore_field_get(new_PSW, MASK_PSW_PRS2) << 2) |
+                    tricore_field_get(new_PSW, MASK_PSW_PRS);
+    } else {
+        psw_write(env, new_PSW);
+    }
+    tricore_task_exception_return(env, task_return_frame);
+}
+
+void HELPER(rfh)(CPUTriCoreState *env)
+{
+    uint32_t ea;
+    uint32_t new_PCXI;
+    uint32_t new_PSW;
+
+    /* if (VCON1.CVMN != 0) then trap(PRIV); */
+    /* if (VCON2.VMN == 0) then trap(OPD) */
+    /* if (PCXI[19:0] == 0) then trap(CSU); */
+    if ((env->PCXI & 0xfffff) == 0) {
+        /* raise csu trap */
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
+    }
+    /* if (PCXI.UL == 0) then trap(CTYP); */
+    if (pcxi_get_ul(env) == 0) {
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
+    }
+    /* if (!cdc_zero() AND PSW.CDE) then trap(NEST); */
+    if (!cdc_zero(&(env->PSW)) && (env->PSW & MASK_PSW_CDE)) {
+        /* raise NEST trap */
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_NEST, GETPC());
+    }
+    /* new_PC = {A[11] [31:1], 1'b0}; */
+    env->PC = env->gpr_a[11] & ~0x1;
+    /* HRHV.ICR.IE = PCXI.PIE; */
+    /* HRHV.ICR.CCPN = PCXI.PCPN; */
+    /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
+    ea = (pcxi_get_pcxs(env) << 28) |
+        (pcxi_get_pcxo(env) << 6);
+    /* {new_PCXI, csa_PSW, A[10], A[11], D[8], D[9], D[10], D[11], A[12], A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16-word); */
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    tricore_load_context_upper(env, ea, &new_PCXI, &new_PSW, GETPC());
+    /* M(EA, word) = HRHV.FCX; */
+    cpu_stl_le_data_ra(env, ea, env->FCX, GETPC());
+    env->csa_access = false;
+    /* HRHV.FCX[19:0] = PCXI[19:0]; */
+    env->FCX = (env->PCXI & 0xfff00000) + (env->PCXI & 0x000fffff);
+    /* PCXI = new_PCXI; */
+    env->PCXI = new_PCXI;
+    /* PSW = {csa_PSW[31:16], PPRS[2], csa_PSW[14], PPRS[1:0], csa_PSW[11:0]}; */
+    psw_write(env, (new_PSW & 0xFFFF4FFF) |
+                       (tricore_field_get(env->PPRS, 0x4) << 15) |
+                       (tricore_field_get(env->PPRS, 0x3) << 12));
+    /* PPRS = {csa_PSW.PRS[2], csa_PSW.PRS[1:0]}; */
+    env->PPRS = (tricore_field_get(new_PSW, MASK_PSW_PRS2) << 2) |
+                tricore_field_get(new_PSW, MASK_PSW_PRS);
+    /* VCON1.CVMN = VCON2.VMN */
+    /* HRHV MPU now acting as Level 2 MPU using VCON2.L2_PRS
+    if (VCON1.CVMN == 1)
+        Current hardware resource = HRA
+    else
+        Current hardware resource = HRB */
+}
+
+void HELPER(wait)(CPUTriCoreState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (cpu_has_work(cs)) {
+        /* Don't bother to go into our "low power state" if
+         * we would just wake up immediately.
+         */
+        return;
+    }
+
+    cs->exception_index = EXCP_HLT;
+    cs->halted = 1;
+    cpu_loop_exit(cs);
 }
 
 void HELPER(rfm)(CPUTriCoreState *env)
@@ -2745,10 +3554,10 @@ void HELPER(rfm)(CPUTriCoreState *env)
     icr_set_ccpn(env, pcxi_get_pcpn(env));
 
     /* {PCXI, PSW, A[10], A[11]} = M(DCX, 4 * word); */
-    env->PCXI = cpu_ldl_le_data(env, env->DCX);
-    psw_write(env, cpu_ldl_le_data(env, env->DCX + 4));
-    env->gpr_a[10] = cpu_ldl_le_data(env, env->DCX + 8);
-    env->gpr_a[11] = cpu_ldl_le_data(env, env->DCX + 12);
+    env->PCXI = cpu_ldl_le_data_ra(env, env->DCX, GETPC());
+    psw_write(env, cpu_ldl_le_data_ra(env, env->DCX + 4, GETPC()));
+    env->gpr_a[10] = cpu_ldl_le_data_ra(env, env->DCX + 8, GETPC());
+    env->gpr_a[11] = cpu_ldl_le_data_ra(env, env->DCX + 12, GETPC());
 
     if (tricore_has_feature(env, TRICORE_FEATURE_131)) {
         env->DBGTCR = 0;
@@ -2758,28 +3567,32 @@ void HELPER(rfm)(CPUTriCoreState *env)
 void HELPER(ldlcx)(CPUTriCoreState *env, uint32_t ea)
 {
     uint32_t dummy;
+    tricore_data_check(env, ea, 64, 64, TRICORE_MPU_READ, GETPC());
     /* insn doesn't load PCXI and RA */
-    restore_context_lower(env, ea, &dummy, &dummy);
+    tricore_load_context_lower(env, ea, &dummy, &dummy, GETPC());
 }
 
 void HELPER(lducx)(CPUTriCoreState *env, uint32_t ea)
 {
     uint32_t dummy;
+    tricore_data_check(env, ea, 64, 64, TRICORE_MPU_READ, GETPC());
     /* insn doesn't load PCXI and PSW */
-    restore_context_upper(env, ea, &dummy, &dummy);
+    tricore_load_context_upper(env, ea, &dummy, &dummy, GETPC());
 }
 
 void HELPER(stlcx)(CPUTriCoreState *env, uint32_t ea)
 {
-    save_context_lower(env, ea);
+    tricore_data_check(env, ea, 64, 64, TRICORE_MPU_WRITE, GETPC());
+    tricore_store_context_lower(env, ea, GETPC());
 }
 
 void HELPER(stucx)(CPUTriCoreState *env, uint32_t ea)
 {
-    tricore_save_context_upper(env, ea);
+    tricore_data_check(env, ea, 64, 64, TRICORE_MPU_WRITE, GETPC());
+    tricore_store_context_upper(env, ea, GETPC());
 }
 
-void HELPER(svlcx)(CPUTriCoreState *env)
+void HELPER(svlcx)(CPUTriCoreState *env, uint32_t next_pc)
 {
     uint32_t tmp_FCX;
     uint32_t ea;
@@ -2787,7 +3600,7 @@ void HELPER(svlcx)(CPUTriCoreState *env)
 
     if (env->FCX == 0) {
         /* FCU trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
     /* tmp_FCX = FCX; */
     tmp_FCX = env->FCX;
@@ -2795,11 +3608,13 @@ void HELPER(svlcx)(CPUTriCoreState *env)
     ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
          ((env->FCX & MASK_FCX_FCXO) << 6);
     /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_le_data(env, ea);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    new_FCX = cpu_ldl_le_data_ra(env, ea, GETPC());
     /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
                            A[12], A[13], A[14], A[15], D[12], D[13], D[14],
                            D[15]}; */
-    save_context_lower(env, ea);
+    tricore_store_context_lower(env, ea, GETPC());
+    env->csa_access = false;
 
     /* PCXI.PCPN = ICR.CCPN; */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
@@ -2818,7 +3633,8 @@ void HELPER(svlcx)(CPUTriCoreState *env)
     /* if (tmp_FCX == LCX) trap(FCD);*/
     if (tmp_FCX == env->LCX) {
         /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
+        env->PC = next_pc;
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCD, 0);
     }
 }
 
@@ -2830,7 +3646,7 @@ void HELPER(svucx)(CPUTriCoreState *env)
 
     if (env->FCX == 0) {
         /* FCU trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCU, GETPC());
     }
     /* tmp_FCX = FCX; */
     tmp_FCX = env->FCX;
@@ -2838,11 +3654,13 @@ void HELPER(svucx)(CPUTriCoreState *env)
     ea = ((env->FCX & MASK_FCX_FCXS) << 12) +
          ((env->FCX & MASK_FCX_FCXO) << 6);
     /* new_FCX = M(EA, word); */
-    new_FCX = cpu_ldl_le_data(env, ea);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    new_FCX = cpu_ldl_le_data_ra(env, ea, GETPC());
     /* M(EA, 16 * word) = {PCXI, PSW, A[10], A[11], D[8], D[9], D[10], D[11],
                            A[12], A[13], A[14], A[15], D[12], D[13], D[14],
                            D[15]}; */
-    tricore_save_context_upper(env, ea);
+    tricore_store_context_upper(env, ea, GETPC());
+    env->csa_access = false;
 
     /* PCXI.PCPN = ICR.CCPN; */
     pcxi_set_pcpn(env, icr_get_ccpn(env));
@@ -2861,7 +3679,7 @@ void HELPER(svucx)(CPUTriCoreState *env)
     /* if (tmp_FCX == LCX) trap(FCD);*/
     if (tmp_FCX == env->LCX) {
         /* FCD trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_FCD, GETPC());
     }
 }
 
@@ -2872,12 +3690,12 @@ void HELPER(rslcx)(CPUTriCoreState *env)
     /*   if (PCXI[19: 0] == 0) then trap(CSU); */
     if ((env->PCXI & 0xfffff) == 0) {
         /* CSU trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CSU, GETPC());
     }
     /* if (PCXI.UL == 1) then trap(CTYP); */
     if (pcxi_get_ul(env) == 1) {
         /* CTYP trap */
-        raise_exception_sync_helper(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
+        tricore_raise_exception(env, TRAPC_CTX_MNG, TIN3_CTYP, GETPC());
     }
     /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
     /* EA = {PCXI.PCXS, 6'b0, PCXI.PCXO, 6'b0}; */
@@ -2886,11 +3704,13 @@ void HELPER(rslcx)(CPUTriCoreState *env)
 
     /* {new_PCXI, A[11], A[10], A[11], D[8], D[9], D[10], D[11], A[12],
         A[13], A[14], A[15], D[12], D[13], D[14], D[15]} = M(EA, 16 * word); */
-    restore_context_lower(env, ea, &env->gpr_a[11], &new_PCXI);
+    env->csa_access = tricore_has_feature(env, TRICORE_FEATURE_18);
+    tricore_load_context_lower(env, ea, &env->gpr_a[11], &new_PCXI, GETPC());
     /* M(EA, word) = FCX; */
-    cpu_stl_le_data(env, ea, env->FCX);
+    cpu_stl_le_data_ra(env, ea, env->FCX, GETPC());
     /* M(EA, word) = FCX; */
-    cpu_stl_le_data(env, ea, env->FCX);
+    cpu_stl_le_data_ra(env, ea, env->FCX, GETPC());
+    env->csa_access = false;
     /* FCX[19: 0] = PCXI[19: 0]; */
     env->FCX = (env->FCX & 0xfff00000) + (env->PCXI & 0x000fffff);
     /* PCXI = new_PCXI; */
@@ -2907,18 +3727,407 @@ uint32_t HELPER(psw_read)(CPUTriCoreState *env)
     return psw_read(env);
 }
 
-void HELPER(wait)(CPUTriCoreState *env)
+void HELPER(idle_halt)(CPUTriCoreState *env)
 {
     CPUState *cs = env_cpu(env);
 
-    if (cpu_has_work(cs)) {
-        /* Don't bother to go into our "low power state" if
-         * we would just wake up immediately.
-         */
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+    cpu_loop_exit(cs);
+}
+
+void HELPER(diagnostic_slice_check)(CPUTriCoreState *env, uint32_t pc)
+{
+    CPUState *cs = env_cpu(env);
+
+    env->diagnostic_slice_steps = env->diagnostic_slice_reload;
+    if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) >=
+        env->diagnostic_slice_deadline) {
+        env->PC = pc;
+        cs->exception_index = EXCP_YIELD;
+        cpu_loop_exit(cs);
+    }
+}
+
+void HELPER(store_forensics)(CPUTriCoreState *env, uint32_t addr, uint32_t pc, uint32_t size)
+{
+    if ((addr >> 28) != 7 && !((addr >> 28) == 13 && env_cpu(env)->cpu_index == 0)) {
         return;
     }
+    uint32_t value = cpu_ldl_le_data_ra(env, 0x7001a9e8, 0);
+    if (value >= 0xd000 && value < 0xe000) {
+        fprintf(stderr, "STOREFORENSIC cpu=%d pc=%08x addr=%08x size=%u value=%08x sp=%08x a15=%08x d0=%08x d15=%08x pcxi=%08x fcx=%08x\n",
+          env_cpu(env)->cpu_index, pc, addr, size, value, env->gpr_a[10],env->gpr_a[15],env->gpr_d[0],env->gpr_d[15],env->PCXI,env->FCX);
+    }
+}
 
-    cs->exception_index = EXCP_HLT;
-    cs->halted = 1;
-    cpu_loop_exit(cs);
+/* Isolated bounded observation. No guest state, deadlines or IRQ semantics change.
+ * Only outermost exception intervals are added: nested traps are not double
+ * counted. RFE must release the entry CSA frame. Non-LIFO OS context switches,
+ * unmatched returns, FCU and windows ending inside a handler invalidate a sample.
+ */
+#ifdef __linux__
+typedef struct TaskExceptionAccount {
+    unsigned depth, max_depth, irq, trap, returns, unmatched, overflow, unframed;
+    uint32_t frames[32], first_irq_source;
+    int64_t cpu, wall, cpu_start, wall_start;
+} TaskExceptionAccount;
+typedef struct TaskWindowSample {
+    int64_t virtual_start, wall, cpu;
+    bool valid;
+    TaskExceptionAccount exceptions;
+} TaskWindowSample;
+typedef struct TaskWindowState {
+    bool active;
+    unsigned count, restarted;
+    uint32_t start_pcxi;
+    int64_t virtual_start, wall_start, cpu_start;
+    TaskExceptionAccount exceptions;
+    TaskWindowSample samples[128];
+} TaskWindowState;
+static TaskWindowState task_windows[8];
+static int64_t task_window_after;
+static bool task_irq_enabled;
+static bool task_caller_trace;
+
+static int64_t task_window_clock(clockid_t clock)
+{
+    struct timespec ts;
+    clock_gettime(clock, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+void tricore_task_exception_enter(CPUTriCoreState *env, uint32_t frame,
+                                  unsigned exception, unsigned source)
+{
+    unsigned cpu = env_cpu(env)->cpu_index;
+    TaskExceptionAccount *a;
+    TimelineExceptionFrame *entry;
+
+    /* No global atomic/cache-line traffic for a disabled observer.  The
+     * independent task-window IRQ accounting below still runs when enabled.
+     * Timeline configuration is fixed before vCPUs start. */
+    if (unlikely(tc4x_timeline_enabled()) &&
+        cpu < 8 && timeline_exception_depth[cpu] <
+                   TIMELINE_EXCEPTION_DEPTH) {
+        entry = &timeline_exception_frames[cpu]
+                                      [timeline_exception_depth[cpu]++];
+        *entry = (TimelineExceptionFrame) {
+            .token = qatomic_fetch_inc(&timeline_exception_token) + 1,
+            .frame = frame,
+            .source = source,
+            .irq = exception == EXCP_IRQ,
+        };
+        if (entry->irq) {
+            tc4x_timeline_record(TC4X_TL_IRQ_CPU_ENTER, source,
+                cpu, env->PC, entry->token, frame, exception, env->PSW);
+        }
+        if (unlikely(tc4x_timeline_mmio_context_enabled)) {
+            tc4x_timeline_mmio_note_exception(
+                env_cpu(env), true, exception == EXCP_IRQ);
+        }
+    }
+    if (!task_irq_enabled || cpu >= 8 || !task_windows[cpu].active) {
+        return;
+    }
+    a = &task_windows[cpu].exceptions;
+    if (exception == EXCP_IRQ) {
+        if (!a->irq) {
+            a->first_irq_source = source;
+        }
+        a->irq++;
+    } else {
+        a->trap++;
+    }
+    if (!frame) {
+        a->unframed++;
+        return;
+    }
+    if (a->depth == ARRAY_SIZE(a->frames)) {
+        a->overflow++;
+        return;
+    }
+    if (!a->depth) {
+        a->wall_start = task_window_clock(CLOCK_MONOTONIC);
+        a->cpu_start = task_window_clock(CLOCK_THREAD_CPUTIME_ID);
+    }
+    a->frames[a->depth++] = frame;
+    a->max_depth = MAX(a->max_depth, a->depth);
+}
+
+void tricore_task_exception_return(CPUTriCoreState *env, uint32_t frame)
+{
+    unsigned cpu = env_cpu(env)->cpu_index;
+    TaskExceptionAccount *a;
+    TimelineExceptionFrame *entry;
+
+    if (unlikely(tc4x_timeline_enabled()) &&
+        cpu < 8 && timeline_exception_depth[cpu]) {
+        entry = &timeline_exception_frames[cpu]
+                                      [--timeline_exception_depth[cpu]];
+        if (entry->irq) {
+            tc4x_timeline_record(TC4X_TL_IRQ_EXIT, entry->token,
+                cpu, env->PC, frame, entry->source, env->PSW, 0);
+        }
+        if (unlikely(tc4x_timeline_mmio_context_enabled)) {
+            tc4x_timeline_mmio_note_exception(
+                env_cpu(env), false, entry->irq);
+        }
+    }
+    if (!task_irq_enabled || cpu >= 8 || !task_windows[cpu].active) {
+        return;
+    }
+    a = &task_windows[cpu].exceptions;
+    if (!a->depth || a->frames[a->depth - 1] != frame) {
+        a->unmatched++;
+        a->depth = 0;
+        return;
+    }
+    a->returns++;
+    if (!--a->depth) {
+        a->cpu += task_window_clock(CLOCK_THREAD_CPUTIME_ID) - a->cpu_start;
+        a->wall += task_window_clock(CLOCK_MONOTONIC) - a->wall_start;
+    }
+}
+
+static void task_window_dump(void)
+{
+    for (unsigned cpu = 0; cpu < 8; cpu++) {
+        TaskWindowState *w = &task_windows[cpu];
+        if (!w->count && !w->active) {
+            continue;
+        }
+        fprintf(stderr, "TASKWIN_SUM cpu=%u count=%u restarted=%u open=%u\n",
+                cpu, w->count, w->restarted, w->active);
+        for (unsigned n = 0; n < w->count; n++) {
+            TaskWindowSample *s = &w->samples[n];
+            TaskExceptionAccount *a = &s->exceptions;
+            fprintf(stderr, "TASKWIN cpu=%u sample=%u virtual_start=%"PRId64
+                    " wall=%"PRId64" cpu_ns=%"PRId64"\n",
+                    cpu, n, s->virtual_start, s->wall, s->cpu);
+            if (task_irq_enabled) {
+                fprintf(stderr, "TASKIRQ cpu=%u sample=%u valid=%u irq=%u"
+                        " trap=%u returns=%u depth=%u max_depth=%u unmatched=%u"
+                        " overflow=%u unframed=%u first_source=%u"
+                        " exception_cpu=%"PRId64" exception_wall=%"PRId64"\n",
+                        cpu, n, s->valid, a->irq, a->trap, a->returns,
+                        a->depth, a->max_depth, a->unmatched, a->overflow,
+                        a->unframed, a->first_irq_source, a->cpu, a->wall);
+            }
+        }
+    }
+}
+
+static void __attribute__((constructor)) task_window_runtime_init(void)
+{
+    const char *after = getenv("TC4X_TASK_AFTER_NS");
+    const char *call_targets = getenv("TC4X_CALL_TRACE_TARGETS");
+    task_window_after = after ? g_ascii_strtoll(after, NULL, 0) : 40000000000LL;
+    const char *ret_rw = getenv("TC4X_RET_CONTEXT_RW");
+
+    ret_context_rw = !(ret_rw && !strcmp(ret_rw, "0"));
+    task_irq_enabled = getenv("TC4X_TASK_IRQ_ACCOUNT") != NULL;
+    task_caller_trace = getenv("TC4X_TASK_CALLER_TRACE") != NULL;
+    if (call_targets) {
+        g_auto(GStrv) parts = g_strsplit(call_targets, ",", -1);
+        for (unsigned i = 0; parts[i] && call_trace_target_count <
+                 ARRAY_SIZE(call_trace_targets); i++) {
+            if (parts[i][0]) {
+                call_trace_targets[call_trace_target_count++] =
+                    g_ascii_strtoull(parts[i], NULL, 0) & ~1u;
+            }
+        }
+    }
+    if (getenv("TC4X_TASK_START_PC") && getenv("TC4X_TASK_END_PC")) {
+        atexit(task_window_dump);
+    }
+}
+
+void HELPER(diagnostic_task_window)(CPUTriCoreState *env, uint32_t start)
+{
+    unsigned index = env_cpu(env)->cpu_index;
+    TaskWindowState *w;
+    int64_t now;
+    /* This host-time observer is deliberately inactive under icount. */
+    if (icount_enabled() || index >= 8) {
+        return;
+    }
+    w = &task_windows[index];
+    if (w->count == ARRAY_SIZE(w->samples)) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now < task_window_after) {
+        return;
+    }
+    if (start) {
+        w->restarted += w->active;
+        memset(&w->exceptions, 0, sizeof(w->exceptions));
+        w->active = true;
+        w->start_pcxi = env->PCXI;
+        w->virtual_start = now;
+        w->wall_start = task_window_clock(CLOCK_MONOTONIC);
+        w->cpu_start = task_window_clock(CLOCK_THREAD_CPUTIME_ID);
+        if (task_caller_trace) {
+            fprintf(stderr, "TASKCALL cpu=%u pc=%08x return_pc=%08x"
+                    " a10=%08x a15=%08x pcxi=%08x virt_ns=%"PRId64"\n",
+                    index, env->PC, env->gpr_a[11], env->gpr_a[10],
+                    env->gpr_a[15], env->PCXI, now);
+        }
+    } else if (w->active) {
+        TaskWindowSample *s = &w->samples[w->count++];
+        TaskExceptionAccount *a = &w->exceptions;
+        s->cpu = task_window_clock(CLOCK_THREAD_CPUTIME_ID) - w->cpu_start;
+        s->wall = task_window_clock(CLOCK_MONOTONIC) - w->wall_start;
+        s->virtual_start = w->virtual_start;
+        s->valid = !a->depth && !a->unmatched && !a->overflow && !a->unframed &&
+                   a->returns == a->irq + a->trap &&
+                   a->cpu >= 0 && a->cpu <= s->cpu &&
+                   a->wall >= 0 && a->wall <= s->wall &&
+                   w->start_pcxi == env->PCXI;
+        s->exceptions = *a;
+        w->active = false;
+    }
+}
+
+void HELPER(tc4x_timeline_pc)(CPUTriCoreState *env, uint32_t event,
+                              uint32_t pc, uint32_t a0, uint32_t a1,
+                              uint32_t a2, uint32_t a3)
+{
+    tc4x_timeline_record_pc_event(
+        event, env_cpu(env)->cpu_index, pc, a0, a1, a2, a3);
+}
+
+void HELPER(tc4x_timeline_ret)(CPUTriCoreState *env, uint32_t pc)
+{
+    uint32_t watch[3] = { 0, 0, 0 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(watch); i++) {
+        uint32_t address = tc4x_timeline_watch_addr(i);
+
+        if (address) {
+            watch[i] = cpu_ldub_data_ra(env, address, GETPC());
+        }
+    }
+    tc4x_timeline_record_ret(
+        env_cpu(env)->cpu_index, pc, env->gpr_d[2],
+        watch[0], watch[1], watch[2]);
+}
+
+#else
+void HELPER(diagnostic_task_window)(CPUTriCoreState *env, uint32_t start) { }
+void HELPER(tc4x_timeline_pc)(CPUTriCoreState *env, uint32_t event,
+                              uint32_t pc, uint32_t a0, uint32_t a1,
+                              uint32_t a2, uint32_t a3) { }
+void HELPER(tc4x_timeline_ret)(CPUTriCoreState *env, uint32_t pc) { }
+void tricore_task_exception_enter(CPUTriCoreState *env, uint32_t frame,
+                                  unsigned exception, unsigned source) { }
+void tricore_task_exception_return(CPUTriCoreState *env, uint32_t frame) { }
+#endif
+
+/* Bounded diagnostic ring. No guest memory read/write, timing correction,
+ * interrupt masking or firmware patching is performed by this observer. */
+typedef struct MemTrace390Event {
+    int64_t ns;
+    uint32_t pc, address, value, icr, psw;
+    uint16_t cpu, operation;
+} MemTrace390Event;
+
+static struct {
+    QemuMutex lock;
+    uint32_t pc_lo, pc_hi, addr_lo, addr_hi, addr2_lo, addr2_hi, trigger;
+    uint64_t count, stop_at;
+    bool enabled, frozen, dumped;
+    uint8_t pair[2];
+    MemTrace390Event ring[8192];
+} memtrace390;
+static gsize memtrace390_once;
+
+static void memtrace390_dump(void)
+{
+    if (!memtrace390.count || memtrace390.dumped) {
+        return;
+    }
+    memtrace390.dumped = true;
+    fprintf(stderr, "MEMTRACE390 begin count=%" PRIu64 " trigger=%" PRIu64 "\n",
+            memtrace390.count, memtrace390.stop_at);
+    uint64_t first = memtrace390.count > 8192 ? memtrace390.count - 8192 : 0;
+    for (uint64_t seq = first; seq < memtrace390.count; seq++) {
+        MemTrace390Event *e = &memtrace390.ring[seq % 8192];
+        fprintf(stderr, "MEMTRACE390 seq=%" PRIu64 " ns=%" PRId64
+                " cpu=%u op=%u pc=%08x addr=%08x val=%08x icr=%08x psw=%08x\n",
+                seq, e->ns, e->cpu, e->operation, e->pc, e->address,
+                e->value, e->icr, e->psw);
+    }
+    fprintf(stderr, "MEMTRACE390 end\n");
+}
+
+bool tricore_memtrace_pc(uint32_t pc)
+{
+    if (g_once_init_enter(&memtrace390_once)) {
+        const char *s = getenv("TC4X_MEMTRACE390");
+        if (s) {
+            unsigned lo, hi, alo, ahi, trigger, a2lo = 0, a2hi = 0;
+            int n = sscanf(s, "%x:%x:%x:%x:%x:%x:%x", &lo, &hi, &alo, &ahi, &trigger, &a2lo, &a2hi);
+            if ((n != 5 && n != 7) || (n == 7 && a2lo >= a2hi) || lo >= hi || alo >= ahi || trigger < alo || trigger + 1 >= ahi) {
+                fprintf(stderr, "Invalid TC4X_MEMTRACE390 configuration\n");
+                abort();
+            }
+            memtrace390.enabled = true;
+            memtrace390.pc_lo = lo; memtrace390.pc_hi = hi;
+            memtrace390.addr_lo = alo; memtrace390.addr_hi = ahi;
+            memtrace390.trigger = trigger;
+            memtrace390.addr2_lo = a2lo; memtrace390.addr2_hi = a2hi;
+            memtrace390.pair[0] = memtrace390.pair[1] = 0;
+            qemu_mutex_init(&memtrace390.lock);
+            atexit(memtrace390_dump);
+        }
+        g_once_init_leave(&memtrace390_once, 1);
+    }
+    return memtrace390.enabled && pc >= memtrace390.pc_lo && pc < memtrace390.pc_hi;
+}
+
+static void memtrace390_record(CPUTriCoreState *env, uint32_t pc,
+                              uint32_t address, uint32_t value, uint32_t op)
+{
+    if (!tricore_memtrace_pc(pc) || (op < 2 &&
+        (address < memtrace390.addr_lo || address >= memtrace390.addr_hi) &&
+        (address < memtrace390.addr2_lo || address >= memtrace390.addr2_hi))) {
+        return;
+    }
+    qemu_mutex_lock(&memtrace390.lock);
+    if (!memtrace390.frozen) {
+        MemTrace390Event *e = &memtrace390.ring[memtrace390.count++ % 8192];
+        *e = (MemTrace390Event) { .ns = get_clock(), .pc = pc,
+            .address = address, .value = value, .icr = env->ICR, .psw = env->PSW,
+            .cpu = env_cpu(env)->cpu_index, .operation = op };
+        if (op < 2 && address >= memtrace390.trigger && address <= memtrace390.trigger + 1) {
+            memtrace390.pair[address - memtrace390.trigger] = value;
+            if (!memtrace390.stop_at && op == 1 && memtrace390.pair[0] == 255 &&
+                memtrace390.pair[1] == 255) {
+                memtrace390.stop_at = memtrace390.count + 128;
+            }
+        }
+        if (memtrace390.stop_at && memtrace390.count >= memtrace390.stop_at) {
+            /* Reset writes Header before Tail; don't stop observing on that
+             * legitimate intermediate state. Retain only a persistent pair. */
+            if (memtrace390.pair[0] == 255 && memtrace390.pair[1] == 255) {
+                memtrace390.frozen = true; /* Print only at process exit. */
+            } else {
+                memtrace390.stop_at = 0;
+            }
+        }
+    }
+    qemu_mutex_unlock(&memtrace390.lock);
+}
+
+void HELPER(memtrace)(CPUTriCoreState *env, uint32_t pc, uint32_t address,
+                      uint32_t value, uint32_t op)
+{
+    memtrace390_record(env, pc, address, value & 255, op);
+}
+
+void tricore_memtrace_irq(CPUTriCoreState *env, uint32_t pc, uint32_t source)
+{
+    memtrace390_record(env, pc, 0, source, 2);
 }

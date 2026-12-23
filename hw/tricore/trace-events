@@ -1,0 +1,4 @@
+# See docs/devel/tracing.rst. Generic Ethernet evidence; no protocol parsing.
+tc4x_geth_rx_packet(void *dev, const char *event, int64_t host_ns, int64_t virtual_ns, unsigned length, uint32_t crc, int queue, int channel, uint32_t address, uint32_t status) "dev=%p event=%s host_ns=%" PRId64 " virtual_ns=%" PRId64 " length=%u crc=%08x queue=%d channel=%d address=%08x status=%08x"
+tc4x_geth_rx_state(void *dev, const char *event, int64_t host_ns, uint32_t crc, unsigned used, unsigned capacity, unsigned packets, unsigned cached, uint32_t head, uint32_t tail) "dev=%p event=%s host_ns=%" PRId64 " crc=%08x used=%u capacity=%u packets=%u cached=%u head=%08x tail=%08x"
+tc4x_geth_rx_service(void *dev, const char *event, int64_t host_ns, int64_t virtual_ns, int queue, unsigned pending) "dev=%p event=%s host_ns=%" PRId64 " virtual_ns=%" PRId64 " queue=%d pending=%02x"

@@ -5,11 +5,10 @@ This is an experimental branch based on official QEMU commit
 It adds the `KIT_A2G_TC397_5V_TFT` partial digital board model.
 No third-party QEMU repository is required to build or run this checkout.
 
-The existing official TriCore decoder, arithmetic/floating-point helpers and
-synchronous exception implementation are retained. The board uses the existing
-`tc37x` CPU model (TriCore 1.6.2), with CPU identity, interrupt inputs, context
-entry and WAIT support added for TC397. No TC4xx CPU, TC499 board, or third-party
-semihosting implementation is included.
+The board uses the `tc37x` CPU model (TriCore 1.6.2), with CPU identity,
+interrupt inputs, context entry and WAIT support for TC397. The TriCore
+target also supports [TC4x machines](../tc4x/README.md). TC397 keeps its
+own priority input, interrupt acknowledgement and physical core numbering.
 
 This branch is for personal experiments. It contains AI-assisted changes and
 is not intended for submission to QEMU upstream; see

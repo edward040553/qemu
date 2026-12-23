@@ -167,6 +167,30 @@ uint32_t ssi_transfer(SSIBus *bus, uint32_t val)
     return r;
 }
 
+bool ssi_transfer_word(SSIBus *bus, uint32_t val, uint32_t *received)
+{
+    BusState *b = BUS(bus);
+    BusChild *kid;
+    uint32_t result = 0;
+    bool supported = false;
+
+    QTAILQ_FOREACH(kid, &b->children, sibling) {
+        SSIPeripheral *p = SSI_PERIPHERAL(kid->child);
+        SSIPeripheralClass *spc = p->spc;
+
+        if (!spc->transfer_word) {
+            continue;
+        }
+        supported = true;
+        /* The master only calls this entry after selecting the complete
+         * 16-bit frame. Avoid applying the byte-transfer default CS wrapper
+         * a second time. */
+        result |= spc->transfer_word(p, val);
+    }
+    *received = result;
+    return supported;
+}
+
 const VMStateDescription vmstate_ssi_peripheral = {
     .name = "SSISlave",
     .version_id = 1,
