@@ -54,12 +54,18 @@ void fdmon_poll_downgrade(AioContext *ctx);
 
 #ifdef CONFIG_EPOLL
 bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd);
+bool fdmon_epoll_try_upgrade_gsource(AioContext *ctx, unsigned npfd);
 void fdmon_epoll_setup(AioContext *ctx);
 
 /* list_lock must be held */
 void fdmon_epoll_disable(AioContext *ctx);
 #else
 static inline bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd)
+{
+    return false;
+}
+
+static inline bool fdmon_epoll_try_upgrade_gsource(AioContext *ctx, unsigned npfd)
 {
     return false;
 }

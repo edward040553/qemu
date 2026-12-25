@@ -570,6 +570,9 @@ void tricore_translate_code(CPUState *cs, TranslationBlock *tb, int *max_insns,
                             vaddr pc, void *host_pc);
 G_NORETURN void tricore_raise_exception(CPUTriCoreState *env, uint8_t tclass,
                                         uint8_t tin, uintptr_t pc);
+bool tricore_io_recompile_hint(CPUState *cpu);
+void tricore_boot_pretranslate(CPUState *cpu);
+bool tricore_boot_pretranslate_safe(CPUState *cpu, vaddr pc);
 bool tricore_legacy_interrupt(CPUState *cs, int request);
 bool tricore_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void tricore_cpu_do_interrupt(CPUState *cs);

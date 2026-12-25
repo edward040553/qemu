@@ -26,6 +26,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/cpu-interrupt.h"
 #include "accel/accel-ops.h"
 #include "accel/accel-cpu-ops.h"
 #include "accel/tcg/cpu-loop.h"
@@ -95,6 +96,28 @@ static void tcg_cpu_reset_hold(CPUState *cpu)
 }
 
 /* mask must never be zero, except for A20 change call */
+/* Isolated default-off MTTCG IRQ doorbell optimization. A normal hardware
+ * request needs a translated-block exit and a sleeping CPU wakeup, not a
+ * return through the outer host-work loop. Full kicks for reset/debug/queued
+ * work/pause retain their original path and exit_request is never cleared. */
+static bool irq_kick_noexit, irq_kick_stats;
+static uint64_t irq_kick_count[8]; /* interrupt writers hold the BQL */
+
+static void irq_kick_dump(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(irq_kick_count); i++) {
+        fprintf(stderr, "IRQKICK cpu=%u avoided_outer_exit=%" PRIu64 "\n",
+                i, irq_kick_count[i]);
+    }
+}
+
+static void __attribute__((constructor)) irq_kick_init(void)
+{
+    irq_kick_noexit = getenv("TC4X_IRQ_KICK_NOEXIT") != NULL;
+    irq_kick_stats = getenv("TC4X_IRQ_KICK_STATS") != NULL;
+    if (irq_kick_stats) { atexit(irq_kick_dump); }
+}
+
 void tcg_handle_interrupt(CPUState *cpu, int mask)
 {
     cpu_set_interrupt(cpu, mask);
@@ -104,7 +127,20 @@ void tcg_handle_interrupt(CPUState *cpu, int mask)
      * case its halted.
      */
     if (!qemu_cpu_is_self(cpu)) {
-        qemu_cpu_kick(cpu);
+        if (irq_kick_noexit && qemu_tcg_mttcg_enabled() &&
+            mask == CPU_INTERRUPT_HARD) {
+            /* Publish the interrupt before the TB-exit doorbell. The target
+             * checks interrupt_request at the next boundary. The BQL and
+             * halt condition retain the normal lost-wakeup handshake.
+             * Concurrent full exit requests remain set and are serviced. */
+            qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
+            qemu_cond_broadcast(cpu->halt_cond);
+            if (irq_kick_stats && cpu->cpu_index < ARRAY_SIZE(irq_kick_count)) {
+                irq_kick_count[cpu->cpu_index]++;
+            }
+        } else {
+            qemu_cpu_kick(cpu);
+        }
     } else {
         qatomic_set(&cpu->neg.icount_decr.u16.high, -1);
     }

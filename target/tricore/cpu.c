@@ -428,6 +428,23 @@ uint32_t tricore_cpu_icr_read(CPUTriCoreState *env)
 }
 
 
+static bool tricore_cpu_interrupt_ready(CPUState *cs, int request)
+{
+    CPUTriCoreState *env = &TRICORE_CPU(cs)->env;
+
+    /* Only a masked normal IRQ can avoid BQL. Debug, reset, halt and
+     * asynchronous traps always retain their normal processing path.
+     * IE/CCPN are owned by this vCPU; the router publishes PIPN atomically.
+     * Do not clear or acknowledge anything in this advisory check. */
+    if (!tricore_has_feature(env, TRICORE_FEATURE_18) ||
+        (request & ~CPU_INTERRUPT_HARD)) {
+        return true;
+    }
+    return icr_get_ie(env) &&
+           FIELD_EX32(tricore_cpu_icr_read(env), ICR, PIPN) >
+           FIELD_EX32(env->ICR, ICR, CCPN);
+}
+
 static void tricore_cpu_set_irq(void *opaque, int irq, int level)
 {
     TriCoreCPU *cpu = TRICORE_CPU(opaque);
@@ -638,6 +655,7 @@ static const TCGCPUOps tricore_tcg_ops = {
      */
     .guest_default_memory_order = 0,
     .mttcg_supported = true,
+    .rr_skip_idle = true,
     .initialize = tricore_tcg_init,
     .cpu_exec_enter = tricore_diagnostic_exec_enter,
     .cpu_exec_exit = tricore_diagnostic_exec_exit,
@@ -648,6 +666,10 @@ static const TCGCPUOps tricore_tcg_ops = {
     .mmu_index = tricore_cpu_mmu_index,
     .tlb_fill = tricore_cpu_tlb_fill,
     .pointer_wrap = cpu_pointer_wrap_uint32,
+    .io_recompile_hint = tricore_io_recompile_hint,
+    .boot_pretranslate = tricore_boot_pretranslate,
+    .pretranslate_safe = tricore_boot_pretranslate_safe,
+    .cpu_exec_interrupt_ready = tricore_cpu_interrupt_ready,
     .cpu_exec_interrupt = tricore_cpu_exec_interrupt,
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = tricore_cpu_do_interrupt,

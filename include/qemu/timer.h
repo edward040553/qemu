@@ -227,6 +227,32 @@ void qemu_clock_enable(QEMUClockType type, bool enabled);
 bool qemu_clock_run_timers(QEMUClockType type);
 
 /**
+ * qemu_clock_run_timers_bounded:
+ * @type: clock on which to operate
+ * @max_callbacks: maximum number of due callbacks to run; 0 means unlimited
+ * @max_ns: maximum host-time budget for the batch; 0 means unlimited
+ *
+ * Run expired timers from the default timer list, stopping after either
+ * @max_callbacks callbacks or @max_ns of host time.  Callers that already
+ * hold BQL can use this to bound the time they hold the lock; the main loop
+ * remains responsible for the remaining expired timers.
+ *
+ * Returns: true if any timer ran.
+ */
+bool qemu_clock_run_timers_bounded(QEMUClockType type,
+                                   unsigned max_callbacks,
+                                   int64_t max_ns);
+
+/*
+ * Temporarily suppress timer-list wakeups from the current host thread.
+ * The timer list remains fully updated; callers must ensure that another
+ * execution path (for example a vCPU timer assist or the idle path) will
+ * observe the new deadline before the main loop can sleep indefinitely.
+ */
+void timer_rearm_suppress_begin(void);
+void timer_rearm_suppress_end(void);
+
+/**
  * qemu_clock_run_all_timers:
  *
  * Run all the timers associated with the default timer list

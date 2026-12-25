@@ -23,6 +23,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/trace-clock.h"
+#ifdef CONFIG_LINUX
+#include <sys/resource.h>
+#endif
+#include "system/tc4x_irq_window_diag.h"
 #include "qemu/coroutine-tls.h"
 #include "qapi/error.h"
 #include "exec/gdbstub.h"
@@ -367,13 +372,21 @@ static QemuCond qemu_cpu_cond;
 /* system init */
 static QemuCond qemu_pause_cond;
 
+static void bql_observe_init(void);
+
 void qemu_init_cpu_loop(void)
 {
     qemu_init_sigbus();
     qemu_cond_init(&qemu_cpu_cond);
     qemu_cond_init(&qemu_pause_cond);
+#ifdef __linux__
+    qemu_mutex_init_bql_diagnostic(&bql);
+#else
     qemu_mutex_init(&bql);
 
+#endif
+
+    bql_observe_init();
     qemu_thread_get_self(&io_thread);
 }
 
@@ -472,11 +485,14 @@ bool mutex_is_bql(QemuMutex *mutex)
     return mutex == &bql;
 }
 
+static void bql_observe_status(bool locked);
+
 void bql_update_status(bool locked)
 {
     /* This function should only be used when an update happened.. */
     assert(bql_locked() != locked);
     set_bql_locked(locked);
+    bql_observe_status(locked);
 }
 
 static uint32_t bql_unlock_blocked;
@@ -513,12 +529,391 @@ void rust_bql_mock_lock(void)
  * The BQL is taken from so many places that it is worth profiling the
  * callers directly, instead of funneling them all through a single function.
  */
+
+/* Bounded diagnostic only. Record lock owners and waiters without changing
+ * locking, host priorities, virtual time or guest state. Cond-wait releases
+ * are recorded separately, so sleeping is never counted as lock ownership. */
+typedef struct BqlObservation {
+    int64_t begin, end;
+    const char *file;
+    int line, core;
+    char kind;
+} BqlObservation;
+static BqlObservation bql_observations[4096];
+static unsigned bql_observation_count;
+typedef struct BqlAggregate {
+    const char *file;
+    int64_t wait_sum, wait_max;
+    uint64_t count;
+    int line, core;
+    char kind;
+} BqlAggregate;
+static BqlAggregate bql_aggregates[4096];
+static unsigned bql_aggregate_count;
+static int64_t bql_observation_origin;
+static int64_t bql_observation_min_ns = 100000;
+static bool bql_observation_enabled;
+static unsigned bql_spin_count;
+static unsigned bql_spin_cpu_mask = 1;
+static unsigned bql_spin_stride = 1;
+static uint64_t bql_spin_successes;
+static uint64_t bql_spin_failures;
+static __thread int64_t bql_hold_begin;
+static __thread int64_t bql_wait_begin;
+static __thread const char *bql_wait_file;
+static __thread int bql_wait_line;
+static __thread const char *bql_hold_file;
+static __thread int bql_hold_line;
+
+static void bql_observe_aggregate(char kind, int64_t duration,
+                                  const char *file, int line, int core)
+{
+    BqlAggregate *row = NULL;
+    unsigned i;
+
+    for (i = 0; i < bql_aggregate_count; i++) {
+        BqlAggregate *candidate = &bql_aggregates[i];
+        if (candidate->kind == kind && candidate->core == core &&
+            candidate->line == line && candidate->file == file) {
+            row = candidate;
+            break;
+        }
+    }
+    if (!row) {
+        if (bql_aggregate_count == ARRAY_SIZE(bql_aggregates)) {
+            return;
+        }
+        row = &bql_aggregates[bql_aggregate_count++];
+        *row = (BqlAggregate) {
+            .file = file, .line = line, .core = core, .kind = kind,
+        };
+    }
+    row->count++;
+    row->wait_sum += duration;
+    row->wait_max = MAX(row->wait_max, duration);
+}
+
+static void bql_observe(char kind, int64_t begin, int64_t end,
+                        const char *file, int line)
+{
+    BqlObservation *r;
+    int core = current_cpu ? current_cpu->cpu_index : -1;
+
+    if (!begin || end - begin < bql_observation_min_ns ||
+        begin - bql_observation_origin < 20000000000LL ||
+        begin - bql_observation_origin > 100000000000LL) {
+        return;
+    }
+    bql_observe_aggregate(kind, end - begin, file, line, core);
+    r = &bql_observations[bql_observation_count++ %
+                          ARRAY_SIZE(bql_observations)];
+    *r = (BqlObservation) { .begin = begin, .end = end, .file = file,
+                           .line = line,
+                           .core = core,
+                           .kind = kind };
+}
+
+static void bql_observe_acquired(int64_t wait, const char *file, int line)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    bql_observe('W', wait, now, file, line);
+    bql_hold_begin = now;
+    bql_hold_file = file;
+    bql_hold_line = line;
+}
+
+static void bql_observe_release(void)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    bql_observe('H', bql_hold_begin, now, bql_hold_file, bql_hold_line);
+    bql_hold_begin = 0;
+}
+
+/* The low-level status hook includes direct condition waits in the CPU
+ * halt path and run_on_cpu(), which bypass the public wait wrapper. */
+static void bql_observe_status(bool locked)
+{
+    if (!bql_observation_enabled) { return; }
+    if (locked) {
+        bql_observe_acquired(bql_wait_begin,
+                            bql_wait_begin ? bql_wait_file : "condition-or-direct-acquire",
+                            bql_wait_begin ? bql_wait_line : 0);
+        bql_wait_begin = 0;
+    } else {
+        bql_observe_release();
+        bql_wait_begin = 0;
+    }
+}
+
+static void bql_observe_dump(void)
+{
+    unsigned count = MIN(bql_observation_count,
+                         ARRAY_SIZE(bql_observations));
+    fprintf(stderr, "BQLOWNERS total=%u kept=%u origin=%" PRId64 "\n",
+            bql_observation_count, count, bql_observation_origin);
+    for (unsigned i = 0; i < bql_aggregate_count; i++) {
+        BqlAggregate *r = &bql_aggregates[i];
+        fprintf(stderr, "BQLSITE kind=%c core=%d count=%" PRIu64
+                " sum_ns=%" PRId64 " max_ns=%" PRId64 " site=%s:%d\n",
+                r->kind, r->core, r->count, r->wait_sum, r->wait_max,
+                r->file ? r->file : "unknown", r->line);
+    }
+    fprintf(stderr, "BQLSPIN successes=%" PRIu64 " failures=%" PRIu64
+            " count=%u\n", bql_spin_successes, bql_spin_failures,
+            bql_spin_count);
+    for (unsigned i = 0; i < count; i++) {
+        BqlObservation *r = &bql_observations[i];
+        fprintf(stderr, "BQLOWNER kind=%c core=%d start=%" PRId64
+                " end=%" PRId64 " site=%s:%d\n", r->kind, r->core,
+                r->begin, r->end, r->file ? r->file : "unknown", r->line);
+    }
+}
+
+static void bql_observe_init(void)
+{
+    const char *minimum = getenv("TC4X_BQL_OWNER_MIN_NS");
+    const char *spin = getenv("TC4X_BQL_SPIN");
+    const char *spin_cpus = getenv("TC4X_BQL_SPIN_CPUS");
+    const char *spin_stride = getenv("TC4X_BQL_SPIN_STRIDE");
+
+    bql_observation_enabled = getenv("TC4X_BQL_OWNER_TRACE") != NULL;
+    if (spin) {
+        char *end;
+        unsigned long value = strtoul(spin, &end, 0);
+        if (!*end && value <= 1000000) {
+            bql_spin_count = value;
+        }
+    }
+    if (spin_cpus) {
+        char *end;
+        unsigned long value = strtoul(spin_cpus, &end, 0);
+        if (!*end && value <= 0xff) {
+            bql_spin_cpu_mask = value;
+        }
+    }
+    if (spin_stride) {
+        char *end;
+        unsigned long value = strtoul(spin_stride, &end, 0);
+        if (!*end && value >= 1 && value <= 64) {
+            bql_spin_stride = value;
+        }
+    }
+    if (bql_observation_enabled) {
+        if (minimum) {
+            char *end;
+            long long value = strtoll(minimum, &end, 0);
+            if (!*end && value >= 0) {
+                bql_observation_min_ns = value;
+            }
+        }
+        bql_observation_origin = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        atexit(bql_observe_dump);
+    }
+}
+
+/* Isolated observer. No guest state, timer or scheduling changes. */
+typedef struct IrqWindowEvent {
+    int64_t host, cpu;
+    uint64_t argument;
+    unsigned kind;
+} IrqWindowEvent;
+typedef struct IrqWindowSched {
+    uint64_t runtime, runqueue, slices;
+    int64_t voluntary, involuntary;
+    bool valid;
+} IrqWindowSched;
+
+/* Linux counters separate runnable wait from other non-running time.
+ * Sample only at the two window boundaries. No policy or affinity changes. */
+static IrqWindowSched irq_window_sched(void)
+{
+    IrqWindowSched s = { 0 };
+#ifdef CONFIG_LINUX
+    static __thread int fd = -1;
+    char buf[160];
+    ssize_t n;
+    struct rusage usage;
+    if (fd < 0) { fd = open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC); }
+    n = fd >= 0 ? pread(fd, buf, sizeof(buf) - 1, 0) : -1;
+    if (n > 0 && getrusage(RUSAGE_THREAD, &usage) == 0) {
+        buf[n] = 0;
+        s.valid = sscanf(buf, "%" SCNu64 " %" SCNu64 " %" SCNu64,
+                         &s.runtime, &s.runqueue, &s.slices) == 3;
+        s.voluntary = usage.ru_nvcsw;
+        s.involuntary = usage.ru_nivcsw;
+    }
+#endif
+    return s;
+}
+
+typedef struct IrqWindowSample {
+    unsigned used, overflow, source, pending;
+    uint64_t sequence;
+    IrqWindowEvent events[64];
+    IrqWindowSched start_sched, end_sched;
+} IrqWindowSample;
+bool tc4x_irq_window_is_enabled;
+static bool irq_window_light;
+static struct {
+    bool active;
+    unsigned good, bad;
+    uint64_t total, interrupted;
+    IrqWindowSample live, samples[10];
+} irq_windows[8];
+
+static void irq_window_dump(void)
+{
+    for (unsigned c = 0; c < 8; c++) {
+        if (!irq_windows[c].total) { continue; }
+        fprintf(stderr, "IRQWINDOWCOUNT core=%u total=%" PRIu64
+                " interrupted=%" PRIu64 " active=%u good=%u bad=%u\n",
+                c, irq_windows[c].total, irq_windows[c].interrupted,
+                irq_windows[c].active, irq_windows[c].good, irq_windows[c].bad);
+        for (unsigned n = 0; n < 10; n++) {
+            IrqWindowSample *s = &irq_windows[c].samples[n];
+            if (!s->used) { continue; }
+            fprintf(stderr, "IRQWINDOW core=%u sample=%u seq=%" PRIu64
+                    " source=%u pending=%u overflow=%u events=%u\n",
+                    c, n, s->sequence, s->source, s->pending, s->overflow, s->used);
+            fprintf(stderr, "IRQWINDOWSCHED core=%u sample=%u valid=%u"
+                    " runtime_begin=%" PRIu64 " runtime_end=%" PRIu64
+                    " queue_begin=%" PRIu64 " queue_end=%" PRIu64
+                    " slices_begin=%" PRIu64 " slices_end=%" PRIu64
+                    " voluntary_begin=%" PRId64 " voluntary_end=%" PRId64
+                    " involuntary_begin=%" PRId64 " involuntary_end=%" PRId64 "\n",
+                    c, n, s->start_sched.valid && s->end_sched.valid,
+                    s->start_sched.runtime, s->end_sched.runtime,
+                    s->start_sched.runqueue, s->end_sched.runqueue,
+                    s->start_sched.slices, s->end_sched.slices,
+                    s->start_sched.voluntary, s->end_sched.voluntary,
+                    s->start_sched.involuntary, s->end_sched.involuntary);
+            for (unsigned j = 0; j < s->used; j++) {
+                IrqWindowEvent *e = &s->events[j];
+                fprintf(stderr, "IRQWINDOWEVENT core=%u sample=%u event=%u"
+                        " kind=%u argument=%" PRIx64 " host=%" PRId64
+                        " cpu=%" PRId64 "\n", c, n, j, e->kind,
+                        e->argument, e->host, e->cpu);
+            }
+        }
+    }
+}
+
+static void __attribute__((constructor)) irq_window_init(void)
+{
+    tc4x_irq_window_is_enabled = getenv("TC4X_IRQ_WINDOW") != NULL;
+    irq_window_light = getenv("TC4X_IRQ_WINDOW_LIGHT") != NULL;
+    if (tc4x_irq_window_is_enabled) { atexit(irq_window_dump); }
+}
+
+void tc4x_irq_window_event(unsigned kind, uint64_t argument)
+{
+    IrqWindowSample *s;
+    IrqWindowEvent *e;
+    unsigned c;
+    if (!tc4x_irq_window_is_enabled || !current_cpu ||
+        current_cpu->cpu_index >= 8) {
+        return;
+    }
+    c = current_cpu->cpu_index;
+    if (!irq_windows[c].active) { return; }
+    s = &irq_windows[c].live;
+    if (s->used == ARRAY_SIZE(s->events)) { s->overflow++; return; }
+    e = &s->events[s->used++];
+    e->kind = kind;
+    e->argument = argument;
+    e->host = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    if (!irq_window_light || kind == 1 || kind == 2) {
+        e->cpu = trace_thread_cpu_ns();
+    } else {
+        e->cpu = -1; /* Not sampled; never interpret as thread time. */
+    }
+}
+
+void tc4x_irq_window_begin(unsigned source)
+{
+    unsigned c;
+    if (!tc4x_irq_window_is_enabled || !current_cpu ||
+        current_cpu->cpu_index >= 3) {
+        return;
+    }
+    c = current_cpu->cpu_index;
+    if (source != 10 + c * 16 || irq_windows[c].bad >= 8) { return; }
+    irq_windows[c].interrupted += irq_windows[c].active;
+    irq_windows[c].active = true;
+    irq_windows[c].live = (IrqWindowSample) {
+        .source = source, .sequence = ++irq_windows[c].total,
+    };
+    if (!irq_window_light) {
+        irq_windows[c].live.start_sched = irq_window_sched();
+    }
+    tc4x_irq_window_event(1, source);
+}
+
+void tc4x_irq_window_end(unsigned source, bool pending)
+{
+    unsigned c, n;
+    if (!tc4x_irq_window_is_enabled || !current_cpu ||
+        current_cpu->cpu_index >= 3) {
+        return;
+    }
+    c = current_cpu->cpu_index;
+    if (!irq_windows[c].active || irq_windows[c].live.source != source) { return; }
+    tc4x_irq_window_event(2, pending);
+    if (!irq_window_light) {
+        irq_windows[c].live.end_sched = irq_window_sched();
+    }
+    irq_windows[c].active = false;
+    if (pending) {
+        n = 2 + irq_windows[c].bad++;
+    } else if (irq_windows[c].good < 2) {
+        n = irq_windows[c].good++;
+    } else {
+        return;
+    }
+    irq_windows[c].live.pending = pending;
+    irq_windows[c].samples[n] = irq_windows[c].live;
+}
+
 void bql_lock_impl(const char *file, int line)
 {
     QemuMutexLockFunc bql_lock_fn = qatomic_read(&bql_mutex_lock_func);
 
     g_assert(!bql_locked());
+    if (bql_observation_enabled) {
+        bql_wait_file = file;
+        bql_wait_line = line;
+        bql_wait_begin = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    }
+    tc4x_irq_window_event(3, line);
+    if (bql_spin_count && current_cpu && current_cpu->cpu_index < 32 &&
+        (bql_spin_cpu_mask & (1u << current_cpu->cpu_index))) {
+        unsigned delay = 0;
+        for (unsigned i = 0; i < bql_spin_count; i++) {
+            if (!delay) {
+                if (!qemu_mutex_trylock_impl(&bql, file, line)) {
+                    qatomic_inc(&bql_spin_successes);
+                    tc4x_irq_window_event(4, line);
+                    return;
+                }
+                delay = bql_spin_stride - 1;
+            } else {
+                /* A stride of one must retry, rather than wrap to UINT_MAX. */
+                delay--;
+            }
+            cpu_relax();
+        }
+        qatomic_inc(&bql_spin_failures);
+    }
     bql_lock_fn(&bql, file, line);
+    tc4x_irq_window_event(4, line);
+}
+
+bool bql_trylock_impl(const char *file, int line)
+{
+    g_assert(!bql_locked());
+    /* The ordinary mutex implementation maintains BQL ownership/debug state
+     * on success, and makes no ownership change on EBUSY. */
+    return qemu_mutex_trylock_impl(&bql, file, line) == 0;
 }
 
 void bql_unlock(void)
@@ -535,7 +930,11 @@ void qemu_cond_wait_bql(QemuCond *cond)
 
 void qemu_cond_timedwait_bql(QemuCond *cond, int ms)
 {
+    if (bql_observation_enabled) { bql_observe_release(); }
     qemu_cond_timedwait(cond, &bql, ms);
+    if (bql_observation_enabled) {
+        bql_observe_acquired(0, "condition-reacquire", 0);
+    }
 }
 
 /* signal CPU creation */

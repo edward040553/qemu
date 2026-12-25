@@ -2911,6 +2911,55 @@ static MemTxResult flatview_write(FlatView *fv, hwaddr addr, MemTxAttrs attrs,
 static bool flatview_access_valid(FlatView *fv, hwaddr addr, hwaddr len,
                                   bool is_write, MemTxAttrs attrs);
 
+MemoryRegion *memory_region_resolve_lockless_subpage(MemoryRegion *mr,
+                                                    hwaddr *offset,
+                                                    unsigned size,
+                                                    bool is_write)
+{
+    subpage_t *subpage;
+    AddressSpaceDispatch *dispatch;
+    MemoryRegionSection *section;
+    MemoryRegion *target;
+    hwaddr address, translated;
+    unsigned index, slot;
+
+    if (!mr->subpage || size != 4 || (*offset & 3) ||
+        *offset > TARGET_PAGE_SIZE - size) {
+        return mr;
+    }
+    subpage = container_of(mr, subpage_t, iomem);
+    index = *offset;
+    slot = subpage->sub_section[index];
+    for (unsigned i = 1; i < size; i++) {
+        if (subpage->sub_section[index + i] != slot) {
+            return mr;
+        }
+    }
+    dispatch = flatview_to_dispatch(subpage->fv);
+    section = &dispatch->map.sections[slot];
+    target = section->mr;
+    if (!target->lockless_io || target->subpage || target->alias ||
+        !target->ops || (is_write && section->readonly) ||
+        (is_write ? !target->ops->write_with_attrs :
+                    !target->ops->read_with_attrs)) {
+        return mr;
+    }
+    address = subpage->base + *offset;
+    if (!section_covers_addr(section, address) ||
+        !section_covers_addr(section, address + size - 1)) {
+        return mr;
+    }
+    translated = address - section->offset_within_address_space +
+                 section->offset_within_region;
+    if (translated & 3) {
+        return mr;
+    }
+    /* No TLB remapping, IOMMU traversal or region expansion. This uses the
+     * same RCU-protected FlatView as the original subpage transaction. */
+    *offset = translated;
+    return target;
+}
+
 static MemTxResult subpage_read(void *opaque, hwaddr addr, uint64_t *data,
                                 unsigned len, MemTxAttrs attrs)
 {
@@ -3556,8 +3605,13 @@ MemTxResult address_space_write_rom(AddressSpace *as, hwaddr addr,
         } else {
             /* ROM/RAM case */
             void *ram_ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
-            memcpy(ram_ptr, buf, l);
-            invalidate_and_set_dirty(mr, addr1, l);
+            /* TCG is cache coherent. An identical ROM restore does not
+             * change guest bytes and need not discard their translated code.
+             * Changed contents still invalidate TBs and mark RAM dirty. */
+            if (!tcg_enabled() || memcmp(ram_ptr, buf, l)) {
+                memcpy(ram_ptr, buf, l);
+                invalidate_and_set_dirty(mr, addr1, l);
+            }
         }
         len -= l;
         addr += l;

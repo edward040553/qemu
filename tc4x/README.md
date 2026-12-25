@@ -54,6 +54,56 @@ at vCPU execution after a running reset. For reproducible instruction
 timing use `-accel tcg,thread=single -icount shift=3,sleep=off`. Wall-clock
 watchdog tests are sensitive to host scheduling under load.
 
+## TCG performance
+
+The port uses the TCG changes from `qemu_tricore` revision `2f63db1`.
+Shared changes include inline register preferences during translation,
+a fast path for indirect branches and two jump-cache entries per hash.
+The larger cache reserves about 2 MiB per vCPU on 64-bit hosts, up from
+64 KiB. Other TCG targets share this cost. The TriCore frontend supplies
+the interrupt check, flash pretranslation and MMIO boundary hints.
+TC1.8 can keep the jump cache across PSW attribute changes. MPU mapping
+changes still invalidate the cache.
+
+Run the binary directly for the default behavior. To try the reference
+timer, device, BQL and startup settings on Linux, run the following.
+
+```bash
+python3 scripts/tc4x-tcg.py --profile native --show-profile
+python3 scripts/tc4x-tcg.py --profile native --qemu "$qemu" -- \
+    -M tc4z -accel tcg,thread=multi -kernel merged.hex -display none
+```
+
+The launcher sets defaults in the child process. Existing environment
+variables take priority. Many switches use presence as the enable flag,
+so unset them to restore the binary defaults. Both profiles slow virtual
+time during the first 10 ms of guest time. The optional `wsl-debug` profile
+also requests a 5 s delay for selected secondary cores. Use a direct
+launch for timing comparisons without those adjustments. The launcher
+omits the reference fork's separate socket receive policy.
+
+For fixed single-threaded icount, `TC4X_QMP_CLOCK_HANDOFF=1` allows the
+experimental QMP sequence `stop`, `x-tcg-switch-to-realtime`, `cont`.
+This is a one-way change to host-paced time and keeps the current
+threading model. Replay and aligned icount are unsupported.
+
+### Reproduce the branch microbenchmark
+
+Build commit `d46e3f8566` separately with the same compiler options.
+On an idle Linux or WSL host, run the following with HMP enabled.
+
+```bash
+python3 scripts/tc4x-tcg-bench.py --baseline /path/to/old/qemu-system-tricore \
+    --qemu "$qemu" --rounds 7 --seconds 0.6
+```
+
+The script clears inherited `TC4X_*` options, alternates the two binaries
+and measures the median guest loop count per second after warmup. Each
+iteration increments a counter, stores it in RAM and takes two indirect
+jumps. The conflict case deliberately maps both destinations to one
+cache slot. Its speedup is specific to that pattern. Whole-firmware
+startup, interrupt latency and CAN timing need separate measurements.
+
 ## Regression tests
 
 Run `bash tc4x/test.sh` from the repository root with `QEMU_BUILD_DIR` set.
@@ -76,6 +126,5 @@ python3 scripts/tc4x-dbg-smoke.py --qemu "$qemu" \
 
 For [TC397 regression](../tc397/README.md), build its five ELF fixtures
 and run `bash tc397/scripts/test-all.sh` with the same build directory.
-The port uses this tree's TCG scheduler. Customer images, DDS peers,
-long-duration CAN tests and the reference fork's host-specific performance
-experiments are outside the local regression suite.
+Customer images, DDS peers and long-duration CAN tests are outside the
+local regression suite.

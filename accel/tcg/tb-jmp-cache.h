@@ -12,7 +12,7 @@
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 
-#define TB_JMP_CACHE_BITS 12
+#define TB_JMP_CACHE_BITS 16
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
 /*
@@ -24,10 +24,31 @@
  */
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
+    /* Only the owning CPU touches this over-approximation. Remote and page
+     * invalidations clear pointers, never these bits. A bit is set before
+     * publishing either way, and reset only by an owner-thread TLB flush. */
+    uint64_t occupied[TB_JMP_CACHE_SIZE / 64];
     struct {
         TranslationBlock *tb;
         vaddr pc;
-    } array[TB_JMP_CACHE_SIZE];
+    } array[TB_JMP_CACHE_SIZE], victim[TB_JMP_CACHE_SIZE];
 } CPUJumpCache;
+
+/* One vCPU inserts; invalidation uses atomic TB pointers in both ways. */
+static inline void tb_jmp_cache_insert(CPUJumpCache *jc, unsigned h,
+                                       vaddr pc, TranslationBlock *tb)
+{
+    TranslationBlock *old = qatomic_read(&jc->array[h].tb);
+    jc->occupied[h / 64] |= UINT64_C(1) << (h % 64);
+    if (old) {
+        jc->victim[h].pc = jc->array[h].pc;
+        qatomic_set(&jc->victim[h].tb, old);
+    }
+    jc->array[h].pc = pc;
+    qatomic_set(&jc->array[h].tb, tb);
+}
+
+/* Owner-thread TLB invalidation; global/remote invalidation stays unchanged. */
+void tcg_flush_jmp_cache_tlb(CPUState *cpu);
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

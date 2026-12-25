@@ -167,6 +167,12 @@ static int qemu_signal_init(Error **errp)
 
 static AioContext *qemu_aio_context;
 static QEMUBH *qemu_notify_bh;
+static bool qemu_notify_direct;
+
+static void __attribute__((constructor)) qemu_notify_init(void)
+{
+    qemu_notify_direct = getenv("TC4X_AIO_NOTIFY_DIRECT") != NULL;
+}
 
 static void notify_event_cb(void *opaque)
 {
@@ -185,7 +191,11 @@ void qemu_notify_event(void)
     if (!qemu_aio_context) {
         return;
     }
-    qemu_bh_schedule(qemu_notify_bh);
+    if (qemu_notify_direct) {
+        aio_notify(qemu_aio_context);
+    } else {
+        qemu_bh_schedule(qemu_notify_bh);
+    }
 }
 
 static GArray *gpollfds;

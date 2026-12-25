@@ -34,6 +34,31 @@
 #include "tcg-accel-ops-icount.h"
 #include "tcg-accel-ops-rr.h"
 
+static bool budget_diag_enabled;
+static uint64_t diag_budgets[10], diag_deadline_zero[2];
+static uint64_t diag_calls[16], diag_zero[16], diag_insns[16];
+static void budget_diag_dump(void)
+{
+    fprintf(stderr, "BUDGETDIAG rt_zero=%" PRIu64 " virtual_zero=%" PRIu64 " buckets=",
+            diag_deadline_zero[0], diag_deadline_zero[1]);
+    for (unsigned i = 0; i < 10; i++) { fprintf(stderr, "%" PRIu64 ",", diag_budgets[i]); }
+    fprintf(stderr, "\n");
+    for (unsigned i = 0; i < 16; i++) {
+        if (diag_calls[i]) {
+            fprintf(stderr, "EXECDIAG cpu=%u calls=%" PRIu64 " zero=%" PRIu64 " insns=%" PRIu64 "\n",
+                    i, diag_calls[i], diag_zero[i], diag_insns[i]);
+        }
+    }
+}
+
+static void __attribute__((constructor)) budget_diag_init(void)
+{
+    budget_diag_enabled = getenv("TC4X_ICOUNT_BUDGET_STATS") != NULL;
+    if (budget_diag_enabled) {
+        atexit(budget_diag_dump);
+    }
+}
+
 static int64_t icount_get_limit(void)
 {
     int64_t deadline;
@@ -46,9 +71,13 @@ static int64_t icount_get_limit(void)
         deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                               QEMU_TIMER_ATTR_ALL);
         /* Check realtime timers, because they help with input processing */
-        deadline = qemu_soonest_timeout(deadline,
-                qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
-                                           QEMU_TIMER_ATTR_ALL));
+        int64_t rt_deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_REALTIME,
+                                                       QEMU_TIMER_ATTR_ALL);
+        if (unlikely(budget_diag_enabled)) {
+            diag_deadline_zero[0] += rt_deadline == 0;
+            diag_deadline_zero[1] += deadline == 0;
+        }
+        deadline = qemu_soonest_timeout(deadline, rt_deadline);
 
         /*
          * Maintain prior (possibly buggy) behaviour where if no deadline
@@ -94,12 +123,22 @@ int64_t icount_percpu_budget(int cpu_count)
 {
     int64_t limit = icount_get_limit();
     int64_t timeslice = limit / cpu_count;
+    static int64_t max_budget = -1;
+
+    if (max_budget < 0) {
+        const char *value = getenv("TC4X_ICOUNT_MAX_BUDGET_NS");
+        char *end = NULL;
+        int64_t budget_ns = value ? g_ascii_strtoll(value, &end, 0) : 0;
+
+        max_budget = value && end != value && budget_ns > 0 ?
+            icount_round(budget_ns) : INT64_MAX;
+    }
 
     if (timeslice == 0) {
         timeslice = limit;
     }
 
-    return timeslice;
+    return MIN(timeslice, max_budget);
 }
 
 void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
@@ -116,7 +155,24 @@ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 
     replay_mutex_lock();
 
+    /*
+     * Re-evaluate after acquiring the replay mutex: timer deadlines may have
+     * moved while this vCPU was waiting.
+     */
     cpu->icount_budget = MIN(icount_get_limit(), cpu_budget);
+    if (unlikely(budget_diag_enabled)) {
+        static const uint64_t limits[] = {
+            0, 1, 4, 16, 64, 256, 1024, 4096, 65535
+        };
+        unsigned bucket;
+
+        for (bucket = 0; bucket < ARRAY_SIZE(limits); bucket++) {
+            if (cpu->icount_budget <= limits[bucket]) {
+                break;
+            }
+        }
+        diag_budgets[bucket]++;
+    }
     insns_left = MIN(0xffff, cpu->icount_budget);
     cpu->neg.icount_decr.u16.low = insns_left;
     cpu->icount_extra = cpu->icount_budget - insns_left;
@@ -134,6 +190,15 @@ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 
 void icount_process_data(CPUState *cpu)
 {
+    if (unlikely(budget_diag_enabled) &&
+        (unsigned)cpu->cpu_index < ARRAY_SIZE(diag_calls)) {
+        uint64_t done = cpu->icount_budget - cpu->neg.icount_decr.u16.low -
+                        cpu->icount_extra;
+        diag_calls[cpu->cpu_index]++;
+        diag_zero[cpu->cpu_index] += !done;
+        diag_insns[cpu->cpu_index] += done;
+    }
+
     /* Account for executed instructions */
     icount_update(cpu);
 

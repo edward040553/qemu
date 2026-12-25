@@ -39,6 +39,7 @@
 #ifndef CONFIG_USER_ONLY
 #include "hw/core/boards.h"
 #include "exec/tb-flush.h"
+#include "qemu/timer.h"
 #include "system/runstate.h"
 #endif
 #include "accel/accel-ops.h"
@@ -85,6 +86,27 @@ static void tcg_accel_instance_init(Object *obj)
 bool one_insn_per_tb;
 
 #ifndef CONFIG_USER_ONLY
+static void tcg_boot_pretranslate_work(CPUState *cpu, run_on_cpu_data data)
+{
+    cpu->cc->tcg_ops->boot_pretranslate(cpu);
+}
+
+static void tcg_boot_pre_resume(AccelState *as, bool step_pending)
+{
+    static bool considered;
+    CPUState *cpu;
+    if (considered) { return; }
+    considered = true;
+    if (!getenv("TC4X_BOOT_PRETRANSLATE") || icount_enabled() ||
+        step_pending || qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) != 0) { return; }
+    CPU_FOREACH(cpu) {
+        if (cpu->cpu_index == 0 && cpu->cc->tcg_ops->boot_pretranslate) {
+            run_on_cpu(cpu, tcg_boot_pretranslate_work, RUN_ON_CPU_NULL);
+        }
+    }
+    g_assert(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) == 0);
+}
+
 static void tcg_vm_change_state(void *opaque, bool running, RunState state)
 {
     if (state == RUN_STATE_RESTORE_VM) {
@@ -261,6 +283,9 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     AccelClass *ac = ACCEL_CLASS(oc);
     ac->name = "tcg";
     ac->init_machine = tcg_init_machine;
+#ifndef CONFIG_USER_ONLY
+    ac->pre_resume_vm = tcg_boot_pre_resume;
+#endif
     ac->cpu_common_realize = tcg_exec_realizefn;
     ac->cpu_common_unrealize = tcg_exec_unrealizefn;
     ac->get_stats = tcg_get_stats;

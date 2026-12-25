@@ -24,6 +24,7 @@ static int64_t stm_lock_trace_threshold_ns;
 static __thread int64_t stm_trace_cpu_start_ns;
 static __thread int64_t stm_schedule_timer_cpu_ns;
 static __thread int64_t stm_schedule_publish_cpu_ns;
+static bool stm_write_defer_rearm;
 static bool stm_fast_late_diag;
 
 static void stm_fast_late_dump(void);
@@ -36,6 +37,7 @@ static void __attribute__((constructor)) stm_lock_trace_init(void)
         stm_lock_trace_threshold_ns =
             MAX(1, g_ascii_strtoll(setting, NULL, 10)) * 1000;
     }
+    stm_write_defer_rearm = getenv("TC4X_STM_WRITE_DEFER_REARM") != NULL;
     stm_fast_late_diag = getenv("TC4X_STM_FASTLATE") != NULL;
     if (stm_fast_late_diag) {
         atexit(stm_fast_late_dump);
@@ -660,7 +662,13 @@ static void stm_irq_bh(void *opaque)
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     stm_latch_matches(s, now);
+    if (stm_write_defer_rearm) {
+        timer_rearm_suppress_begin();
+    }
     stm_schedule_at(s, now);
+    if (stm_write_defer_rearm) {
+        timer_rearm_suppress_end();
+    }
     if (stm_lock_trace_threshold_ns) {
         stm_trace_lock(s, "irq_bh", start, acquired,
                        qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
@@ -969,7 +977,13 @@ static bool stm_write_fast(TC4xStmState *s, hwaddr offset, uint64_t value,
     if (unlikely(tc4x_irq_window_is_enabled)) {
         tc4x_irq_window_event(11, offset);
     }
+    if (stm_write_defer_rearm) {
+        timer_rearm_suppress_begin();
+    }
     stm_schedule_at(s, now);
+    if (stm_write_defer_rearm) {
+        timer_rearm_suppress_end();
+    }
     if (fastlate_sampled) {
         stm_fast_late_note_write(
             s, offset, fastlate_counter, fastlate_old_cmp, value, now,

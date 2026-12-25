@@ -46,3 +46,5 @@ stub_ss.add(files('device_tree-stub.c'))
 if host_os == 'linux'
   system_ss.add(files('async-teardown.c'))
 endif
+
+system_ss.add(files('tc4x_timeline.c'))

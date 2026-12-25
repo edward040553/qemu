@@ -42,6 +42,10 @@ typedef struct QemuEvent {
 #define QEMU_THREAD_DETACHED 1
 
 void qemu_mutex_init(QemuMutex *mutex);
+#ifdef __linux__
+void qemu_mutex_init_bql_diagnostic(QemuMutex *mutex);
+void qemu_mutex_init_pi_diagnostic(QemuMutex *mutex);
+#endif
 void qemu_mutex_destroy(QemuMutex *mutex);
 int TSA_NO_TSA qemu_mutex_trylock_impl(QemuMutex *mutex, const char *file,
                                        const int line);

@@ -305,7 +305,7 @@ void tricore_psw_tlb_flush(CPUTriCoreState *env)
         /* PSW changes attributes, not address translation. Its complete
          * attribute context is part of cpu_get_tb_cpu_state(). APU/MPU
          * register changes must continue using the ordinary flush APIs. */
-        tlb_flush(cpu);
+        tlb_flush_keep_jmp_cache(cpu);
         if (cpu->cpu_index < ARRAY_SIZE(psw_context_flushes)) {
             qatomic_inc(&psw_context_flushes[cpu->cpu_index]);
         }
@@ -379,3 +379,29 @@ FIELD_GETTER_WITH_FEATURE(icr_get_ie, ICR, IE, 161)
 FIELD_SETTER_WITH_FEATURE(icr_set_ie, ICR, IE, 161)
 FIELD_GETTER(icr_get_ccpn, ICR, CCPN)
 FIELD_SETTER(icr_set_ccpn, ICR, CCPN)
+
+bool tricore_boot_pretranslate_safe(CPUState *cpu, vaddr pc)
+{
+    CPUTriCoreState *env = cpu_env(cpu);
+    /* Only direct program-flash mappings; no peripheral, LMU, IOMMU, or
+     * speculative MPU checks that could record architectural side effects. */
+    if ((env->SYSCON & MASK_SYSCON_PRO_TEN) || (pc >> 32) ||
+        ((pc >> 28) != 8 && (pc >> 28) != 10)) { return false; }
+    for (unsigned i = 0; i < 2; i++) {
+        hwaddr base = (pc & TARGET_PAGE_MASK) + i * TARGET_PAGE_SIZE;
+        hwaddr offset, len = TARGET_PAGE_SIZE;
+        MemoryRegion *mr = address_space_translate(cpu_get_address_space(cpu, 0),
+            base, &offset, &len, false, MEMTXATTRS_UNSPECIFIED);
+        if (!memory_region_is_ram(mr) || memory_region_is_ram_device(mr) ||
+            len < TARGET_PAGE_SIZE) { return false; }
+    }
+    return true;
+}
+
+void tricore_boot_pretranslate(CPUState *cpu)
+{
+    CPUTriCoreState *env = cpu_env(cpu);
+    g_autofree CPUTriCoreState *saved = g_memdup2(env, sizeof(*env));
+    tcg_cpu_boot_pretranslate(cpu);
+    g_assert(memcmp(saved, env, sizeof(*env)) == 0);
+}

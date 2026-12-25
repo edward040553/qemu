@@ -121,7 +121,34 @@ static void fdmon_poll_update(AioContext *ctx,
 
 static void fdmon_poll_gsource_prepare(AioContext *ctx)
 {
-    /* Do nothing */
+    static gsize enabled;
+    AioHandler *node;
+    unsigned count = 0;
+
+    if (g_once_init_enter(&enabled)) {
+        g_once_init_leave(&enabled, getenv("TC4X_GSOURCE_EPOLL") ? 2 : 1);
+    }
+    if (enabled != 2) {
+        return;
+    }
+
+    /* GLib does not call fdmon_poll_wait(), so it never reaches the normal
+     * automatic upgrade. Reuse that backend and its fallback behavior. */
+    qemu_lockcnt_inc(&ctx->list_lock);
+    QLIST_FOREACH_RCU(node, &ctx->aio_handlers, node) {
+        if (!QLIST_IS_INSERTED(node, node_deleted) && node->pfd.events) {
+            count++;
+        }
+    }
+    if (fdmon_epoll_try_upgrade_gsource(ctx, count)) {
+        QLIST_FOREACH_RCU(node, &ctx->aio_handlers, node) {
+            if (!QLIST_IS_INSERTED(node, node_deleted) && node->pfd.events) {
+                g_source_remove_poll(&ctx->source, &node->pfd);
+            }
+        }
+        fprintf(stderr, "GSOURCE_EPOLL enabled fds=%u\n", count);
+    }
+    qemu_lockcnt_dec(&ctx->list_lock);
 }
 
 static bool fdmon_poll_gsource_check(AioContext *ctx)

@@ -39,6 +39,7 @@
 #include "exec/icount.h"
 #include "exec/replay-core.h"
 #include "system/tcg.h"
+#include "system/tc4x_timeline.h"
 #include "exec/helper-proto-common.h"
 #include "tcg-accel-ops.h"
 #include "tb-jmp-cache.h"
@@ -124,6 +125,8 @@ static void print_delay(const SyncClocks *sc)
 
 static void init_delay_params(SyncClocks *sc, CPUState *cpu)
 {
+    static int64_t last_trace_realtime;
+
     if (!icount_align_option) {
         return;
     }
@@ -141,6 +144,18 @@ static void init_delay_params(SyncClocks *sc, CPUState *cpu)
     /* Print every 2s max if the guest is late. We limit the number
        of printed messages to NB_PRINT_MAX(currently 100) */
     print_delay(sc);
+
+    if (getenv("TC4X_ICOUNT_TRACE") &&
+        sc->realtime_clock - last_trace_realtime >= NANOSECONDS_PER_SECOND) {
+        fprintf(stderr,
+                "TC4X_ICOUNT_TRACE virtual=%" PRId64
+                " realtime=%" PRId64 " diff=%" PRId64
+                " max_delay=%" PRId64 " max_advance=%" PRId64 "\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                sc->realtime_clock, sc->diff_clk,
+                max_delay, max_advance);
+        last_trace_realtime = sc->realtime_clock;
+    }
 }
 #else
 static void align_clocks(SyncClocks *sc, const CPUState *cpu)
@@ -157,6 +172,56 @@ struct tb_desc {
     CPUArchState *env;
     tb_page_addr_t page_addr0;
 };
+
+/* Isolated bounded cold-start observer; never executes extra guest code. */
+#if defined(__linux__) && !defined(CONFIG_USER_ONLY)
+static bool boot_tb_trace_enabled;
+static struct {
+    int64_t host, thread, virt;
+    uint64_t pc;
+    unsigned kind, flags;
+} boot_tb_trace[256];
+static unsigned boot_tb_trace_count;
+
+static void boot_tb_trace_dump(void)
+{
+    for (unsigned i = 0; i < boot_tb_trace_count; i++) {
+        fprintf(stderr, "BOOTTB i=%u kind=%u pc=%08" PRIx64
+                " host=%" PRId64 " thread=%" PRId64 " virt=%" PRId64 " flags=%u\n",
+                i, boot_tb_trace[i].kind, boot_tb_trace[i].pc,
+                boot_tb_trace[i].host, boot_tb_trace[i].thread,
+                boot_tb_trace[i].virt, boot_tb_trace[i].flags);
+    }
+}
+
+static void __attribute__((constructor)) boot_tb_trace_init(void)
+{
+    boot_tb_trace_enabled = getenv("TC4X_BOOT_TB_TRACE") != NULL;
+    if (boot_tb_trace_enabled) { atexit(boot_tb_trace_dump); }
+}
+
+static void boot_tb_event(CPUState *cpu, unsigned kind, uint64_t pc)
+{
+    struct timespec h, t;
+    unsigned n;
+    int64_t virt;
+    if (!boot_tb_trace_enabled || cpu->cpu_index != 0 ||
+        boot_tb_trace_count == ARRAY_SIZE(boot_tb_trace)) { return; }
+    virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (virt > 50000000) { return; }
+    clock_gettime(CLOCK_MONOTONIC, &h);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    n = boot_tb_trace_count++;
+    boot_tb_trace[n].host = h.tv_sec * 1000000000LL + h.tv_nsec;
+    boot_tb_trace[n].thread = t.tv_sec * 1000000000LL + t.tv_nsec;
+    boot_tb_trace[n].virt = virt;
+    boot_tb_trace[n].pc = pc;
+    boot_tb_trace[n].kind = kind;
+    boot_tb_trace[n].flags = cpu->cc->tcg_ops->get_tb_cpu_state(cpu).flags;
+}
+#else
+static void boot_tb_event(CPUState *cpu, unsigned kind, uint64_t pc) { }
+#endif
 
 static bool tb_lookup_cmp(const void *p, const void *d)
 {
@@ -227,6 +292,40 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
  *
  * Returns: an existing translation block or NULL.
  */
+/* Isolated counters: one writer per vCPU; emitted only during exit. */
+static bool diagnostic_cache_count;
+static uint64_t diagnostic_victim_hits[8];
+static struct {
+    uint64_t total, hit, empty, pc, flags, cflags, base, absent;
+} QEMU_ALIGNED(64) diagnostic_cache[8];
+static void diagnostic_cache_dump(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(diagnostic_cache); i++) {
+        fprintf(stderr, "TBVICTIM cpu=%u hit=%" PRIu64 "\n",
+                i, diagnostic_victim_hits[i]);
+        fprintf(stderr, "TBCACHE cpu=%u total=%" PRIu64 " hit=%" PRIu64
+                " empty=%" PRIu64 " pc=%" PRIu64 " flags=%" PRIu64
+                " cflags=%" PRIu64 " base=%" PRIu64 " absent=%" PRIu64 "\n",
+                i, diagnostic_cache[i].total, diagnostic_cache[i].hit,
+                diagnostic_cache[i].empty, diagnostic_cache[i].pc,
+                diagnostic_cache[i].flags, diagnostic_cache[i].cflags,
+                diagnostic_cache[i].base, diagnostic_cache[i].absent);
+    }
+}
+
+/* The cached TB remains RCU-protected. These fields are immutable except
+ * cflags, which must still be read atomically to reject CF_INVALID. Compare
+ * the full key without a dependent conditional branch for every field. */
+static inline bool tb_cached_state_matches(const TranslationBlock *tb,
+                                           TCGTBCPUState s)
+{
+    uint64_t mismatch = tb->cs_base ^ s.cs_base;
+
+    mismatch |= tb->flags ^ s.flags;
+    mismatch |= tb_cflags(tb) ^ s.cflags;
+    return mismatch == 0;
+}
+
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
@@ -240,21 +339,40 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     jc = cpu->tb_jmp_cache;
 
     tb = qatomic_read(&jc->array[hash].tb);
+    if (diagnostic_cache_count && cpu->cpu_index < ARRAY_SIZE(diagnostic_cache)) {
+        unsigned i = cpu->cpu_index;
+        diagnostic_cache[i].total++;
+        if (!tb) { diagnostic_cache[i].empty++; }
+        else if (jc->array[hash].pc != s.pc) { diagnostic_cache[i].pc++; }
+        else if (tb->cs_base != s.cs_base) { diagnostic_cache[i].base++; }
+        else if (tb->flags != s.flags) { diagnostic_cache[i].flags++; }
+        else if (tb_cflags(tb) != s.cflags) { diagnostic_cache[i].cflags++; }
+        else { diagnostic_cache[i].hit++; }
+    }
     if (likely(tb &&
                jc->array[hash].pc == s.pc &&
-               tb->cs_base == s.cs_base &&
-               tb->flags == s.flags &&
-               tb_cflags(tb) == s.cflags)) {
+               tb_cached_state_matches(tb, s))) {
+        goto hit;
+    }
+
+    tb = qatomic_read(&jc->victim[hash].tb);
+    if (tb && jc->victim[hash].pc == s.pc &&
+        tb_cached_state_matches(tb, s)) {
+        if (diagnostic_cache_count && cpu->cpu_index < 8) {
+            diagnostic_victim_hits[cpu->cpu_index]++;
+        }
         goto hit;
     }
 
     tb = tb_htable_lookup(cpu, s);
     if (tb == NULL) {
+        if (diagnostic_cache_count && cpu->cpu_index < ARRAY_SIZE(diagnostic_cache)) {
+            diagnostic_cache[cpu->cpu_index].absent++;
+        }
         return NULL;
     }
 
-    jc->array[hash].pc = s.pc;
-    qatomic_set(&jc->array[hash].tb, tb);
+    tb_jmp_cache_insert(jc, hash, s.pc, tb);
 
 hit:
     /*
@@ -374,9 +492,13 @@ static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
  * If found, return the code pointer.  If not found, return
  * the tcg epilogue so that we return into cpu_tb_exec.
  */
-const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+static const void * __attribute__((noinline))
+tcg_lookup_tb_ptr_full(CPUState *cpu, vaddr pc, uint64_t cs_base,
+                      uint32_t flags, uint32_t cflags)
 {
-    CPUState *cpu = env_cpu(env);
+    TCGTBCPUState s = {
+        .pc = pc, .flags = flags, .cflags = cflags, .cs_base = cs_base,
+    };
     TranslationBlock *tb;
 
     /*
@@ -387,9 +509,6 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
      * The next TB, if we chain to it, will clear the flag again.
      */
     cpu->neg.can_do_io = true;
-
-    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
-    s.cflags = curr_cflags(cpu);
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
         cpu_loop_exit(cpu);
@@ -405,6 +524,59 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     }
 
     return tb->tc.ptr;
+}
+
+/* Keep the normal hit path independent of diagnostic and miss-path
+ * register requirements. This is the same per-vCPU cache and full key;
+ * no extra pointer lifetime, replacement policy or permission cache exists.
+ * Breakpoints, execution logging and statistics use the unchanged full path.
+ */
+const void *tcg_lookup_tb_ptr_from_state(CPUState *cpu, TCGTBCPUState s)
+{
+    CPUJumpCache *jc;
+    TranslationBlock *tb;
+    unsigned hash;
+
+    if (unlikely(diagnostic_cache_count ||
+                 !QTAILQ_EMPTY(&cpu->breakpoints) ||
+                 qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC))) {
+        return tcg_lookup_tb_ptr_full(cpu, s.pc, s.cs_base,
+                                      s.flags, s.cflags);
+    }
+
+    /* The original full path also sets this before a possible page walk. */
+    cpu->neg.can_do_io = true;
+    tcg_debug_assert(!(s.cflags & CF_INVALID));
+    jc = cpu->tb_jmp_cache;
+    hash = tb_jmp_cache_hash_func(s.pc);
+    tb = qatomic_read(&jc->array[hash].tb);
+    if (likely(tb && jc->array[hash].pc == s.pc &&
+               tb_cached_state_matches(tb, s))) {
+        goto hit;
+    }
+    tb = qatomic_read(&jc->victim[hash].tb);
+    if (tb && jc->victim[hash].pc == s.pc &&
+        tb_cached_state_matches(tb, s)) {
+        goto hit;
+    }
+    /* The owner is the only cache inserter. The full retry preserves all
+     * original fault, debug, page-walk and global-lookup behavior on a miss.
+     */
+    return tcg_lookup_tb_ptr_full(cpu, s.pc, s.cs_base,
+                                      s.flags, s.cflags);
+
+hit:
+    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
+    return tb->tc.ptr;
+}
+
+const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+{
+    CPUState *cpu = env_cpu(env);
+    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+
+    s.cflags = curr_cflags(cpu);
+    return tcg_lookup_tb_ptr_from_state(cpu, s);
 }
 
 /* Return the current PC from CPU, which may be cached in TB. */
@@ -548,6 +720,107 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
     }
     assert_no_pages_locked();
 }
+
+#ifndef CONFIG_USER_ONLY
+/* Isolated experiment: bounded static control-flow walk. Only generate TBs;
+ * never call cpu_exec or execute generated code. Normal cache keys and code
+ * invalidation remain in force. An indirect branch ends the explored path. */
+static __thread struct {
+    bool active;
+    unsigned count, limit, dropped;
+    uint64_t *pc;
+    GHashTable *seen;
+} boot_pretranslate;
+
+bool tcg_boot_pretranslate_active(void)
+{
+    return boot_pretranslate.active;
+}
+
+void tcg_boot_pretranslate_hint(vaddr pc)
+{
+    if (!boot_pretranslate.active || (pc & 1)) { return; }
+    uint64_t key = pc;
+    if (g_hash_table_contains(boot_pretranslate.seen, &key)) { return; }
+    if (boot_pretranslate.count < boot_pretranslate.limit) {
+        uint64_t *slot = &boot_pretranslate.pc[boot_pretranslate.count++];
+        *slot = pc;
+        g_hash_table_add(boot_pretranslate.seen, slot);
+    } else {
+        boot_pretranslate.dropped++;
+    }
+}
+
+
+void tcg_cpu_boot_pretranslate(CPUState *cpu)
+{
+    CPUState *previous_cpu = current_cpu;
+    int previous_exception = cpu->exception_index;
+    int64_t started = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    volatile unsigned generated = 0, skipped = 0;
+    bool locked = bql_locked();
+    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+    RCU_READ_LOCK_GUARD();
+
+    g_assert(cpu->stopped && !cpu->running);
+    current_cpu = cpu;
+    s.cflags = curr_cflags(cpu);
+    /* Keep a strict bound even for malformed ROMs. Keys point into a fixed
+     * allocation and are valid until the entire walk finishes. Only code
+     * generation occurs here, before VM time starts; the limit is not a
+     * guest timing or watchdog setting. Existing callers retain 4096. */
+    const char *setting = getenv("TC4X_BOOT_PRETRANSLATE_LIMIT");
+    uint64_t limit = 4096;
+    if (setting) {
+        char *end;
+        uint64_t requested = g_ascii_strtoull(setting, &end, 10);
+        if (*setting && !*end && requested >= 256 && requested <= 65536) {
+            limit = requested;
+        }
+    }
+    boot_pretranslate.limit = limit;
+    boot_pretranslate.pc = g_new(uint64_t, limit);
+    boot_pretranslate.seen = g_hash_table_new(g_int64_hash, g_int64_equal);
+    boot_pretranslate.count = 0;
+    boot_pretranslate.dropped = 0;
+    boot_pretranslate.active = true;
+    tcg_boot_pretranslate_hint(s.pc);
+    if (sigsetjmp(cpu->jmp_env, 0) == 0) {
+        for (unsigned i = 0; i < boot_pretranslate.count; i++) {
+            s.pc = boot_pretranslate.pc[i];
+            if (!cpu->cc->tcg_ops->pretranslate_safe(cpu, s.pc)) { skipped++; continue; }
+            if (!tb_lookup(cpu, s)) {
+                mmap_lock();
+                tb_gen_code(cpu, s);
+                mmap_unlock();
+                generated++;
+                if (getenv("TC4X_BOOT_PRE_KEYS")) {
+                    fprintf(stderr, "BOOTPREKEY pc=%08" PRIx64
+                            " flags=%u cflags=%u\n", (uint64_t)s.pc,
+                            s.flags, s.cflags);
+                }
+            }
+        }
+    } else {
+        cpu_exec_longjmp_cleanup(cpu);
+        if (locked && !bql_locked()) { bql_lock(); }
+    }
+    boot_pretranslate.active = false;
+    g_hash_table_destroy(boot_pretranslate.seen);
+    g_free(boot_pretranslate.pc);
+    boot_pretranslate.seen = NULL;
+    boot_pretranslate.pc = NULL;
+    cpu->exception_index = previous_exception;
+    current_cpu = previous_cpu;
+    fprintf(stderr, "BOOTPRE generated=%u queued=%u skipped=%u wall_ns=%" PRId64
+            " virt_ns=%" PRId64 " state_unchanged=1\n", generated,
+            boot_pretranslate.count, skipped,
+            qemu_clock_get_ns(QEMU_CLOCK_HOST) - started,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    fprintf(stderr, "BOOTPRECOVER limit=%u dropped=%u\n",
+            boot_pretranslate.limit, boot_pretranslate.dropped);
+}
+#endif
 
 void cpu_exec_step_atomic(CPUState *cpu)
 {
@@ -807,7 +1080,10 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 #ifdef CONFIG_USER_ONLY
     assert(!cpu_test_interrupt(cpu, ~0));
 #else
-    if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+    if (unlikely(cpu_test_interrupt(cpu, ~0)) &&
+        (!cpu->cc->tcg_ops->cpu_exec_interrupt_ready ||
+         cpu->cc->tcg_ops->cpu_exec_interrupt_ready(
+             cpu, qatomic_read(&cpu->interrupt_request)))) {
         bql_lock();
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
@@ -942,6 +1218,12 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
 static int __attribute__((noinline))
 cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 {
+#ifndef CONFIG_USER_ONLY
+    const bool timeline_pc_sample = tc4x_timeline_pc_sample_enabled();
+    const bool timeline_mmio_context = tc4x_timeline_mmio_context_enabled;
+#else
+    const bool timeline_pc_sample = false, timeline_mmio_context = false;
+#endif
     int excp;
 
     /* if an exception is pending, we execute it here */
@@ -951,6 +1233,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             TranslationBlock *tb;
+            bool tb_translated;
             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
             s.cflags = cpu->cflags_next_tb;
 
@@ -967,18 +1250,31 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 cpu->cflags_next_tb = -1;
             }
 
+            if (unlikely(timeline_pc_sample)) {
+                tc4x_timeline_sample_cpu(cpu, s.pc);
+            }
+
             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
                 break;
             }
 
             tb = tb_lookup(cpu, s);
+            tb_translated = tb == NULL;
             if (tb == NULL) {
                 CPUJumpCache *jc;
                 uint32_t h;
 
+                if (unlikely(timeline_mmio_context)) {
+                    tc4x_timeline_mmio_translation_start(cpu);
+                }
                 mmap_lock();
+                boot_tb_event(cpu, 3, s.pc);
                 tb = tb_gen_code(cpu, s);
+                boot_tb_event(cpu, 4, s.pc);
                 mmap_unlock();
+                if (unlikely(timeline_mmio_context)) {
+                    tc4x_timeline_mmio_translation_done(cpu);
+                }
 
                 /*
                  * We add the TB in the virtual pc hash table
@@ -986,8 +1282,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  */
                 h = tb_jmp_cache_hash_func(s.pc);
                 jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = s.pc;
-                qatomic_set(&jc->array[h].tb, tb);
+                tb_jmp_cache_insert(jc, h, s.pc, tb);
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1006,6 +1301,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                 tb_add_jump(last_tb, tb_exit, tb);
             }
 
+            if (unlikely(timeline_mmio_context)) {
+                tc4x_timeline_mmio_note_tb(cpu, s.pc, tb->icount,
+                                           tb_translated);
+            }
             cpu_loop_exec_tb(cpu, tb, s.pc, &last_tb, &tb_exit);
 
             /* Try to align the host and virtual clocks
@@ -1031,6 +1330,11 @@ int cpu_exec(CPUState *cpu)
     int excp;
     SyncClocks sc = { 0 };
 
+#if defined(__linux__) && !defined(CONFIG_USER_ONLY)
+    if (unlikely(boot_tb_trace_enabled)) {
+        boot_tb_event(cpu, 1, cpu->cc->get_pc(cpu));
+    }
+#endif
     /* replay_interrupt may need current_cpu */
     current_cpu = cpu;
 
@@ -1052,6 +1356,11 @@ int cpu_exec(CPUState *cpu)
      * what we have to do is sleep until it is 0. As for the
      * advance/delay we gain here, we try to fix it next time.
      */
+#if defined(__linux__) && !defined(CONFIG_USER_ONLY)
+    if (unlikely(boot_tb_trace_enabled)) {
+        boot_tb_event(cpu, 2, cpu->cc->get_pc(cpu));
+    }
+#endif
     init_delay_params(&sc, cpu);
 
     excp = cpu_exec_setjmp(cpu, &sc);
@@ -1065,6 +1374,8 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
     static bool tcg_target_initialized;
 
     if (!tcg_target_initialized) {
+        diagnostic_cache_count = getenv("TC4X_TB_CACHE_STATS") != NULL;
+        if (diagnostic_cache_count) { atexit(diagnostic_cache_dump); }
         /* Check mandatory TCGCPUOps handlers */
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 #ifndef CONFIG_USER_ONLY

@@ -90,9 +90,11 @@ typedef struct DisasContext {
     bool mpu_enabled;
     bool global_write_allowed;
     unsigned mpu_checked;
+    uint32_t boot_previous_opcode;
     /* Only adjacent decoded MOVH.A -> LEA -> CALLI, reset at every TB. */
     uint32_t calli_constant;
     unsigned calli_stage, calli_reg;
+    bool boot_memory_boundary;
     uint32_t hflags, saved_hflags;
     uint64_t features;
     uint32_t icr_ie_mask, icr_ie_offset;
@@ -103,6 +105,12 @@ static bool spi_return_trace_enabled;
 static bool pointer_slots_enabled;
 static bool pointer_trace_enabled;
 static bool guest_insns_trace_enabled;
+static bool device_assist_enabled;
+static unsigned device_assist_steps;
+static bool timer_assist_enabled;
+static unsigned timer_assist_steps;
+static bool combined_assist_enabled;
+static bool target_lookup_enabled;
 static bool calli_lookup_enabled;
 
 static void __attribute__((constructor)) translate_env_init(void)
@@ -115,6 +123,33 @@ static void __attribute__((constructor)) translate_env_init(void)
     pointer_slots_enabled = getenv("TC4X_POINTER_SLOTS") != NULL;
     pointer_trace_enabled = getenv("TC4X_PTRTRACE") != NULL;
     guest_insns_trace_enabled = getenv("TC4X_GUEST_INSNS_TRACE") != NULL;
+    const char *assist = getenv("TC4X_DEVICE_ASSIST");
+
+    if (assist) {
+        device_assist_enabled = true;
+        device_assist_steps =
+            MIN(64, MAX(1, g_ascii_strtoull(assist, NULL, 0)));
+    }
+    timer_assist_enabled = getenv("TC4X_TIMER_ASSIST") != NULL;
+    assist = getenv("TC4X_TIMER_STEPS");
+    timer_assist_steps =
+        assist ? MIN(64, MAX(1, g_ascii_strtoull(assist, NULL, 0))) : 8;
+    /*
+     * Device and timer assistance normally use the same TB cadence. Combine
+     * their otherwise identical per-TB budget update while retaining both
+     * helper implementations and their original order. Fall back to separate
+     * paths for unequal cadences or when either feature is disabled.
+     */
+    const char *combined_assist = getenv("TC4X_COMBINED_ASSIST");
+
+    combined_assist_enabled =
+        !(combined_assist && !strcmp(combined_assist, "0")) &&
+        device_assist_enabled && timer_assist_enabled &&
+        device_assist_steps == timer_assist_steps;
+    const char *target_lookup = getenv("TC4X_TARGET_LOOKUP");
+
+    target_lookup_enabled =
+        !(target_lookup && !strcmp(target_lookup, "0"));
     const char *calli_lookup = getenv("TC4X_CALLI_LOOKUP");
 
     calli_lookup_enabled =
@@ -326,6 +361,7 @@ static void gen_check_ea_segment(DisasContext *ctx, TCGv_i32 base,
 static void gen_data_check(DisasContext *ctx, TCGv_i32 address, unsigned size,
                             unsigned align, unsigned access)
 {
+    ctx->boot_memory_boundary = true;
     if (has_feature(ctx, TRICORE_FEATURE_18) &&
         (ctx->mpu_checked & access) != access) {
         TCGLabel *done = NULL;
@@ -368,6 +404,7 @@ static void gen_check_global_write(DisasContext *ctx, unsigned reg)
 static void gen_circ_check(DisasContext *ctx, unsigned reg, unsigned size,
                            unsigned align, unsigned access)
 {
+    ctx->boot_memory_boundary = true;
     if (has_feature(ctx, TRICORE_FEATURE_18)) {
         gen_helper_circ_check(tcg_env, cpu_gpr_a[reg], cpu_gpr_a[reg + 1],
                               tcg_constant_i32(size), tcg_constant_i32(align),
@@ -458,12 +495,6 @@ static void gen_store_forensics(DisasContext *ctx, TCGv_i32 addr, unsigned size)
 static void gen_memtrace_32(DisasContext *ctx, TCGv_i32 value,
                             TCGv_i32 address, MemOp op, unsigned permission)
 {
-    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) {
-        TCGv_i64 wide = tcg_temp_new_i64();
-
-        tcg_gen_extu_i32_i64(wide, value);
-        gen_helper_tc4x_mmio_end(tcg_env, wide);
-    }
     if ((op & MO_SIZE) == MO_8 && tricore_memtrace_pc(ctx->base.pc_next)) {
         gen_helper_memtrace(tcg_env, tcg_constant_i32(ctx->base.pc_next),
                             address, value,
@@ -474,9 +505,6 @@ static void gen_memtrace_32(DisasContext *ctx, TCGv_i32 value,
 static void gen_memtrace_64(DisasContext *ctx, TCGv_i64 value,
                             TCGv_i32 address, MemOp op, unsigned permission)
 {
-    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) {
-        gen_helper_tc4x_mmio_end(tcg_env, value);
-    }
 }
 
 /* Check the effective address once, including split quad-word transfers. */
@@ -486,11 +514,10 @@ static void gen_mpu_##kind##_i##bits(DisasContext *ctx, TCGv_i##bits value, \
 { \
     gen_data_check(ctx, address, 1 << (op & MO_SIZE), \
                    data_alignment(op, address_reg), permission); \
-    if (tc4x_timeline_mmio_insn(ctx->base.pc_next)) { \
-        gen_helper_tc4x_mmio_begin(tcg_env, \
-            tcg_constant_i32(ctx->base.pc_next), address, \
-            tcg_constant_i32(memop_size(op)), \
-            tcg_constant_i32(permission == TRICORE_MPU_WRITE)); \
+    if (bits == 32 && permission == TRICORE_MPU_WRITE && \
+        tc4x_timeline_mmio_insn(ctx->base.pc_next)) { \
+        gen_helper_tc4x_timeline_mmio_insn( \
+            tcg_env, tcg_constant_i32(ctx->base.pc_next)); \
     } \
     tcg_gen_qemu_##kind##_i##bits(value, address, ctx->mem_idx, op); \
     gen_memtrace_##bits(ctx, value, address, op, permission); \
@@ -3464,15 +3491,34 @@ static void gen_calc_usb_mulr_h(TCGv_i32 arg)
 
 /* helpers for generating program flow micro-ops */
 
+static void gen_tricore_lookup_and_goto_ptr(DisasContext *ctx)
+{
+    if (target_lookup_enabled && !ctx->base.plugin_enabled &&
+        !(tb_cflags(ctx->base.tb) &
+          (CF_NO_GOTO_PTR | CF_SINGLE_STEP | CF_USE_ICOUNT))) {
+        TCGv_ptr target = tcg_temp_new_ptr();
+        TCGOp *op;
+
+        gen_helper_tricore_lookup_tb_ptr(target, tcg_env);
+        op = tcg_emit_op(INDEX_op_goto_ptr, 1);
+        TCGOP_TYPE(op) = TCG_TYPE_PTR;
+        op->args[0] = tcgv_ptr_arg(target);
+        ctx->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+    tcg_gen_lookup_and_goto_ptr();
+}
+
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_index, vaddr dest)
 {
+    tcg_boot_pretranslate_hint(dest);
     if (translator_use_goto_tb(&ctx->base, dest)) {
         tcg_gen_goto_tb(tb_slot_index);
         gen_save_pc(dest);
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_index);
     } else {
         gen_save_pc(dest);
-        tcg_gen_lookup_and_goto_ptr();
+        gen_tricore_lookup_and_goto_ptr(ctx);
     }
     ctx->base.is_jmp = DISAS_NORETURN;
 }
@@ -3515,6 +3561,7 @@ static void gen_fcall_save_ctx(DisasContext *ctx)
 
     tcg_gen_addi_i32(temp, cpu_gpr_a[10], -4);
     gen_mpu_st_i32(ctx, cpu_gpr_a[11], temp, MO_LESL);
+    tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
     tcg_gen_movi_i32(cpu_gpr_a[11], ctx->pc_succ_insn);
     tcg_gen_mov_i32(cpu_gpr_a[10], temp);
 }
@@ -3554,6 +3601,7 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         break;
     case OPC1_32_B_CALL:
     case OPC1_16_SB_CALL:
+        tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
         gen_helper_call(tcg_env, tcg_constant_i32(ctx->pc_succ_insn),
                          tcg_constant_i32(ctx->base.pc_next + offset * 2));
         gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
@@ -3650,6 +3698,7 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         break;
 /* B-format */
     case OPC1_32_B_CALLA:
+        tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
         gen_helper_call(tcg_env, tcg_constant_i32(ctx->pc_succ_insn),
                          tcg_constant_i32(EA_B_ABSOLUT(offset)));
         gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
@@ -3663,12 +3712,14 @@ static void gen_compute_branch(DisasContext *ctx, uint32_t opc, int r1,
         gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
         break;
     case OPC1_32_B_JLA:
+        tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
         tcg_gen_movi_i32(cpu_gpr_a[11], ctx->pc_succ_insn);
         /* fall through */
     case OPC1_32_B_JA:
         gen_goto_tb(ctx, 0, EA_B_ABSOLUT(offset));
         break;
     case OPC1_32_B_JL:
+        tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
         tcg_gen_movi_i32(cpu_gpr_a[11], ctx->pc_succ_insn);
         gen_goto_tb(ctx, 0, ctx->base.pc_next + offset * 2);
         break;
@@ -4458,6 +4509,7 @@ static void decode_16Bit_opc(DisasContext *ctx)
                     break;
                 case 1:
                     if (has_feature(ctx, TRICORE_FEATURE_18)) {
+                        tcg_boot_pretranslate_hint(ctx->pc_succ_insn);
                         gen_helper_call(tcg_env,
                                         tcg_constant_i32(
                                             ctx->pc_succ_insn),
@@ -9993,6 +10045,7 @@ static void tricore_tr_init_disas_context(DisasContextBase *dcbase,
     ctx->mpu_enabled = FIELD_EX32(tb_flags, TB_FLAGS, MPU);
     ctx->global_write_allowed = FIELD_EX32(tb_flags, TB_FLAGS, GW);
 
+    ctx->boot_previous_opcode = 0;
     ctx->calli_stage = 0;
     ctx->features = env->features;
     if (has_feature(ctx, TRICORE_FEATURE_161)) {
@@ -10008,6 +10061,55 @@ static void tricore_tr_tb_start(DisasContextBase *db, CPUState *cpu)
 {
     DisasContext *ctx = container_of(db, DisasContext, base);
 
+    if (combined_assist_enabled &&
+        !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        TCGv_i32 budget = tcg_temp_new_i32();
+        TCGLabel *skip = gen_new_label();
+
+        tcg_gen_ld_i32(budget, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_device_budget));
+        tcg_gen_subi_i32(budget, budget, 1);
+        tcg_gen_st_i32(budget, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_device_budget));
+        tcg_gen_brcondi_i32(TCG_COND_GT, budget, 0, skip);
+        gen_helper_diagnostic_combined_assist(
+            tcg_env, tcg_constant_i32(db->pc_first));
+        gen_set_label(skip);
+        goto coop_assist;
+    }
+
+    if (device_assist_enabled &&
+        !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        TCGv_i32 budget = tcg_temp_new_i32();
+        TCGLabel *skip = gen_new_label();
+
+        tcg_gen_ld_i32(budget, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_device_budget));
+        tcg_gen_subi_i32(budget, budget, 1);
+        tcg_gen_st_i32(budget, tcg_env,
+                       offsetof(CPUTriCoreState, diagnostic_device_budget));
+        tcg_gen_brcondi_i32(TCG_COND_GT, budget, 0, skip);
+        gen_helper_diagnostic_device_assist(tcg_env,
+                                            tcg_constant_i32(db->pc_first));
+        gen_set_label(skip);
+    }
+
+    if (timer_assist_enabled &&
+        !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        TCGv_i32 budget = tcg_temp_new_i32();
+        TCGLabel *skip = gen_new_label();
+
+        tcg_gen_ld_i32(budget, tcg_env,
+                      offsetof(CPUTriCoreState, diagnostic_timer_budget));
+        tcg_gen_subi_i32(budget, budget, 1);
+        tcg_gen_st_i32(budget, tcg_env,
+                      offsetof(CPUTriCoreState, diagnostic_timer_budget));
+        tcg_gen_brcondi_i32(TCG_COND_GT, budget, 0, skip);
+        gen_helper_diagnostic_timer_assist(tcg_env, tcg_constant_i32(db->pc_first));
+        gen_set_label(skip);
+    }
+
+coop_assist:
     if (getenv("TC4X_COOP_NS") &&
         !(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
         TCGv_i32 steps = tcg_temp_new_i32();
@@ -10104,6 +10206,114 @@ static bool insn_crosses_page(DisasContext *ctx, CPUTriCoreState *env)
 }
 
 
+/* Isolated translation-boundary optimization. A known I/O instruction still
+ * executes through the ordinary softmmu/device path, as the final instruction
+ * of a TB. A stale or colliding hint can only shorten a TB; it never supplies
+ * register values, skips an instruction, or caches a memory permission. */
+static bool io_tb_hints_enabled, io_tb_hints_stats;
+static bool io_bo_hints_enabled, io_bol_hints_enabled;
+static bool io_word16_hints_enabled;
+static bool boot_memory_hints_enabled = true;
+static uint64_t io_word16_hint_predictions;
+static uint32_t io_tb_hints[8192];
+static uint64_t io_tb_retries, io_tb_invalidations, io_tb_hint_translations;
+
+static void io_tb_hints_dump(void)
+{
+    fprintf(stderr, "IOTBHINT retries=%" PRIu64 " invalidations=%" PRIu64
+            " translations=%" PRIu64 " enabled=%u\n",
+            qatomic_read(&io_tb_retries), qatomic_read(&io_tb_invalidations),
+            qatomic_read(&io_tb_hint_translations), io_tb_hints_enabled);
+    fprintf(stderr, "IOWORD16HINT predictions=%" PRIu64 " enabled=%u\n",
+            qatomic_read(&io_word16_hint_predictions), io_word16_hints_enabled);
+}
+static void __attribute__((constructor)) io_tb_hints_init(void)
+{
+    io_tb_hints_enabled = getenv("TC4X_IO_TB_HINTS") != NULL;
+    io_bo_hints_enabled = getenv("TC4X_IO_BO_HINTS") != NULL;
+    io_bol_hints_enabled = getenv("TC4X_IO_BOL_HINTS") != NULL;
+    io_word16_hints_enabled = getenv("TC4X_IO_WORD16_HINTS") != NULL;
+    const char *memory_hints = getenv("TC4X_BOOT_MEMORY_HINTS");
+    boot_memory_hints_enabled = !memory_hints || strcmp(memory_hints, "0");
+    io_tb_hints_stats = getenv("TC4X_IO_TB_STATS") != NULL;
+    if (io_tb_hints_stats) { atexit(io_tb_hints_dump); }
+}
+static unsigned io_tb_hint_index(uint32_t pc)
+{
+    return ((pc >> 1) ^ (pc >> 14)) & (ARRAY_SIZE(io_tb_hints) - 1);
+}
+bool tricore_io_recompile_hint(CPUState *cpu)
+{
+    CPUTriCoreState *env = cpu_env(cpu);
+    uint32_t pc = env->PC;
+    if (io_tb_hints_stats) { qatomic_inc(&io_tb_retries); }
+    if (!io_tb_hints_enabled || icount_enabled() ||
+        !tricore_has_feature(env, TRICORE_FEATURE_18) || (pc & 1)) {
+        return false;
+    }
+    qatomic_set(&io_tb_hints[io_tb_hint_index(pc)], pc | 1);
+    if (io_tb_hints_stats) { qatomic_inc(&io_tb_invalidations); }
+    return true;
+}
+static bool tricore_io_tb_end_hint(CPUTriCoreState *env, uint32_t pc)
+{
+    bool found = io_tb_hints_enabled && !icount_enabled() &&
+        tricore_has_feature(env, TRICORE_FEATURE_18) && !(pc & 1) &&
+        qatomic_read(&io_tb_hints[io_tb_hint_index(pc)]) == (pc | 1);
+    if (found && io_tb_hints_stats) { qatomic_inc(&io_tb_hint_translations); }
+    return found;
+}
+
+/* The current base-register snapshot is a hint about TB length only.
+ * It may be stale after earlier instructions or for another execution/core.
+ * False positives can only shorten a TB: the generated address, access
+ * checks, MMIO replay and device transactions are unchanged. Restrict this
+ * experiment to non-updating BO/BOL word transfers with signed offsets. */
+static bool tricore_io_bo_end_hint(DisasContext *ctx, CPUTriCoreState *env)
+{
+    uint32_t op = MASK_OP_MAJOR(ctx->opcode);
+    uint32_t sub = MASK_OP_BO_OP2(ctx->opcode);
+    uint32_t address;
+
+    if ((!io_bo_hints_enabled && !io_bol_hints_enabled &&
+         !io_word16_hints_enabled) ||
+        !io_tb_hints_enabled || icount_enabled() ||
+        !has_feature(ctx, TRICORE_FEATURE_18) ||
+        tcg_boot_pretranslate_active()) {
+        return false;
+    }
+    if (io_bol_hints_enabled &&
+        (op == OPC1_32_BOL_LD_W_LONGOFF || op == OPC1_32_BOL_ST_W_LONGOFF)) {
+        address = env->gpr_a[MASK_OP_BOL_S2(ctx->opcode)] +
+                  MASK_OP_BOL_OFF16_SEXT(ctx->opcode);
+    } else if (io_bo_hints_enabled &&
+               ((op == OPCM_32_BO_ADDRMODE_POST_PRE_BASE &&
+                 sub == OPC2_32_BO_ST_W_SHORTOFF) ||
+                (op == OPCM_32_BO_ADDRMODE_LD_POST_PRE_BASE &&
+                 sub == OPC2_32_BO_LD_W_SHORTOFF))) {
+        address = env->gpr_a[MASK_OP_BO_S2(ctx->opcode)] +
+                  MASK_OP_BO_OFF10_SEXT(ctx->opcode);
+    } else if (io_word16_hints_enabled &&
+               (op == OPC1_16_SLR_LD_W || op == OPC1_16_SSR_ST_W)) {
+        address = env->gpr_a[MASK_OP_SLR_S2(ctx->opcode)];
+    } else if (io_word16_hints_enabled &&
+               (op == OPC1_16_SLRO_LD_W || op == OPC1_16_SSRO_ST_W)) {
+        address = env->gpr_a[15] + 4 * MASK_OP_SLRO_OFF4(ctx->opcode);
+    } else if (io_word16_hints_enabled &&
+               (op == OPC1_16_SRO_LD_W || op == OPC1_16_SRO_ST_W)) {
+        address = env->gpr_a[MASK_OP_SRO_S2(ctx->opcode)] +
+                  4 * MASK_OP_SRO_OFF4(ctx->opcode);
+    } else {
+        return false;
+    }
+    if ((address >> 28) != 0xf) {
+        return false;
+    }
+    if (!(op & 1) && io_tb_hints_stats) {
+        qatomic_inc(&io_word16_hint_predictions);
+    }
+    return true;
+}
 
 /* Isolated bounded task timing; absent environment means no generated hook. */
 static bool task_window_enabled;
@@ -10142,6 +10352,7 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     insn_lo = translator_lduw_end(env, &ctx->base, ctx->base.pc_next, MO_LE);
     is_16bit = tricore_insn_is_16bit(insn_lo);
     ctx->mpu_checked = 0;
+    ctx->boot_memory_boundary = false;
     /* The LMU's SRI APU is independent of the core-local MPU enable. */
     if (ctx->mpu_enabled || tricore_sri_memory(env, ctx->base.pc_next)) {
         gen_helper_mpu_check(tcg_env, tcg_constant_i32(ctx->base.pc_next),
@@ -10176,6 +10387,31 @@ static void tricore_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         } else {
             ctx->calli_stage = 0;
         }
+    }
+    if (tcg_boot_pretranslate_active()) {
+        /* Common address materialization, restricted to two adjacent decoded
+         * instructions. This is only a cache hint, never a predicted jump. */
+        uint32_t previous = ctx->boot_previous_opcode;
+        if (MASK_OP_MAJOR(previous) == OPC1_32_RLC_MOVH_A &&
+            MASK_OP_MAJOR(ctx->opcode) == OPC1_32_BOL_LEA_LONGOFF &&
+            MASK_OP_RLC_D(previous) == MASK_OP_BOL_S2(ctx->opcode)) {
+            tcg_boot_pretranslate_hint(
+                ((uint32_t)MASK_OP_RLC_CONST16(previous) << 16) +
+                MASK_OP_BOL_OFF16_SEXT(ctx->opcode));
+        }
+        ctx->boot_previous_opcode = ctx->opcode;
+        /* Make memory accesses the last instruction of warmed TBs. The
+         * ordinary softmmu checks still perform each real access. */
+        if (io_tb_hints_enabled && boot_memory_hints_enabled &&
+            ctx->boot_memory_boundary) {
+            uint32_t pc = ctx->base.pc_next;
+            qatomic_set(&io_tb_hints[io_tb_hint_index(pc)], pc | 1);
+        }
+    }
+    if (ctx->base.is_jmp == DISAS_NEXT &&
+        (tricore_io_tb_end_hint(env, ctx->base.pc_next) ||
+         tricore_io_bo_end_hint(ctx, env))) {
+        ctx->base.is_jmp = DISAS_TOO_MANY;
     }
     ctx->base.pc_next = ctx->pc_succ_insn;
 
@@ -10229,13 +10465,14 @@ static void tricore_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
         break;
     }
     case DISAS_EXIT_UPDATE:
+        tcg_boot_pretranslate_hint(ctx->base.pc_next);
         gen_save_pc(ctx->base.pc_next);
         /* fall through */
     case DISAS_EXIT:
         tcg_gen_exit_tb(NULL, 0);
         break;
     case DISAS_JUMP:
-        tcg_gen_lookup_and_goto_ptr();
+        gen_tricore_lookup_and_goto_ptr(ctx);
         break;
     case DISAS_NORETURN:
         break;

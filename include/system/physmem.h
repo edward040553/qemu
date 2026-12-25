@@ -103,4 +103,11 @@ bool physical_memory_snapshot_get_dirty(DirtyBitmapSnapshot *snap,
                                         ram_addr_t length);
 int ram_block_rebind(Error **errp);
 
+/* Caller holds RCU. Resolve only an aligned, single-section, four-byte
+ * access to a device explicitly opting into lockless attributed I/O. */
+MemoryRegion *memory_region_resolve_lockless_subpage(MemoryRegion *mr,
+                                                    hwaddr *offset,
+                                                    unsigned size,
+                                                    bool is_write);
+
 #endif

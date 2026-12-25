@@ -1,14 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "qemu/osdep.h"
+#include "qemu/trace-clock.h"
 #include "qemu/atomic.h"
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "system/tc4x_timeline.h"
-#include "system/memory.h"
-#include "qemu/main-loop.h"
-#include "cpu.h"
-#include "exec/helper-proto.h"
 
 #define TC4X_TIMELINE_MAX_PAIRS 16
 #define TC4X_TIMELINE_DEFAULT_CAPACITY 65536
@@ -16,6 +13,19 @@
 #define TC4X_MMIO_RECORD_CAPACITY 16384
 #define TC4X_MMIO_MAX_CPUS 8
 #define TC4X_SFR_TRACK_DEFAULT_LIMIT 4096
+
+uint32_t __attribute__((weak))
+tc4x_target_read_u32(CPUState *cpu, uint32_t addr)
+{
+    /*
+     * TriCore provides the real implementation.  Keep the shared system
+     * object linkable for other targets, where the timeline task probe is
+     * not available.
+     */
+    (void)cpu;
+    (void)addr;
+    return UINT32_MAX;
+}
 
 typedef struct TC4xTimelinePair {
     char name[32];
@@ -447,8 +457,6 @@ void tc4x_timeline_sample_cpu(CPUState *cpu, uint32_t pc)
     int64_t now;
     int64_t elapsed;
     int index;
-    struct timespec raw;
-    struct timespec thread;
     uint32_t task_id = UINT32_MAX;
 
     if (!tc4x_timeline_pc_sample_enabled() || !cpu ||
@@ -474,16 +482,13 @@ void tc4x_timeline_sample_cpu(CPUState *cpu, uint32_t pc)
             now - pc_sample_last_ns[index] : 0;
         pc_sample_last_ns[index] = now;
     }
-    clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread);
     if (timeline_pc_task_addr) {
         task_id = tc4x_target_read_u32(cpu, timeline_pc_task_addr);
     }
     tc4x_timeline_record(TC4X_TL_PC_SAMPLE, 0, index, pc,
                          elapsed, task_id,
-                         (int64_t)raw.tv_sec * 1000000000LL + raw.tv_nsec,
-                         (int64_t)thread.tv_sec * 1000000000LL +
-                         thread.tv_nsec);
+                         trace_monotonic_raw_ns(),
+                         trace_thread_cpu_ns());
 }
 
 void tc4x_timeline_record(unsigned kind, unsigned id, int cpu, uint32_t pc,
@@ -493,9 +498,6 @@ void tc4x_timeline_record(unsigned kind, unsigned id, int cpu, uint32_t pc,
     uint64_t seq;
     uint64_t slot;
     TC4xTimelineRecord *record;
-    struct timespec host;
-    struct timespec raw;
-    struct timespec thread;
     int64_t virtual_ns;
 
     if (!tc4x_timeline_is_enabled ||
@@ -521,17 +523,14 @@ void tc4x_timeline_record(unsigned kind, unsigned id, int cpu, uint32_t pc,
         return;
     }
     slot = seq % record_capacity;
-    clock_gettime(CLOCK_MONOTONIC, &host);
     record = &records[slot];
     record->seq = seq;
-    record->host_ns = (int64_t)host.tv_sec * 1000000000LL + host.tv_nsec;
+    record->host_ns = trace_monotonic_ns();
     if (timeline_thread_clock) {
-        clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
-        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread);
         record->host_raw_ns =
-            (int64_t)raw.tv_sec * 1000000000LL + raw.tv_nsec;
+            trace_monotonic_raw_ns();
         record->thread_cpu_ns =
-            (int64_t)thread.tv_sec * 1000000000LL + thread.tv_nsec;
+            trace_thread_cpu_ns();
         record->thread_id = qemu_get_thread_id();
     } else {
         record->host_raw_ns = 0;
@@ -640,30 +639,6 @@ bool tc4x_timeline_mmio_insn(uint32_t pc)
     return tc4x_timeline_is_enabled && mmio_probe_enabled && mmio_pc_in_range(pc);
 }
 
-static inline int64_t host_monotonic_ns(void)
-{
-    struct timespec now;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
-}
-
-static inline int64_t host_monotonic_raw_ns(void)
-{
-    struct timespec now;
-
-    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
-    return (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
-}
-
-static inline int64_t thread_cpu_ns(void)
-{
-    struct timespec now;
-
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
-    return (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
-}
-
 void tc4x_timeline_mmio_set_pc(CPUState *cpu, uint32_t pc)
 {
     unsigned index;
@@ -681,10 +656,10 @@ void tc4x_timeline_mmio_set_pc(CPUState *cpu, uint32_t pc)
         pending->record_index < mmio_record_count) {
         TC4xMmioRecord *record = &mmio_records[pending->record_index];
 
-        record->resume_ns = host_monotonic_ns() - pending->host_end;
+        record->resume_ns = trace_monotonic_ns() - pending->host_end;
         record->resume_raw_ns =
-            host_monotonic_raw_ns() - record->host_raw_end;
-        record->resume_cpu_ns = thread_cpu_ns() - record->cpu_end;
+            trace_monotonic_raw_ns() - record->host_raw_end;
+        record->resume_cpu_ns = trace_thread_cpu_ns() - record->cpu_end;
         record->resume_thread_id = qemu_get_thread_id();
         record->resume_tb_count = pending->resume_tb_count;
         record->resume_translation_count = pending->resume_translation_count;
@@ -749,8 +724,8 @@ void tc4x_timeline_mmio_translation_start(CPUState *cpu)
     if (!pending) {
         return;
     }
-    pending->resume_translation_start = host_monotonic_ns();
-    pending->resume_translation_start_cpu = thread_cpu_ns();
+    pending->resume_translation_start = trace_monotonic_ns();
+    pending->resume_translation_start_cpu = trace_thread_cpu_ns();
 }
 
 void tc4x_timeline_mmio_translation_done(CPUState *cpu)
@@ -765,9 +740,9 @@ void tc4x_timeline_mmio_translation_done(CPUState *cpu)
         return;
     }
     pending->resume_translation_ns +=
-        host_monotonic_ns() - pending->resume_translation_start;
+        trace_monotonic_ns() - pending->resume_translation_start;
     pending->resume_translation_cpu_ns +=
-        thread_cpu_ns() - pending->resume_translation_start_cpu;
+        trace_thread_cpu_ns() - pending->resume_translation_start_cpu;
     pending->resume_translation_start = 0;
     pending->resume_translation_start_cpu = 0;
 }
@@ -833,14 +808,14 @@ bool tc4x_timeline_mmio_begin(CPUState *cpu, uint64_t addr, uint64_t value,
         return false;
     }
     pending = &mmio_pending[cpu->cpu_index];
-    now = host_monotonic_ns();
+    now = trace_monotonic_ns();
     if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < timeline_start_ns ||
         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= timeline_end_ns) {
         return false;
     }
     if (pending->active && pending->pc == pc && pending->addr == addr &&
         pending->size == size && pending->write == is_write) {
-        int64_t cpu_now = thread_cpu_ns();
+        int64_t cpu_now = trace_thread_cpu_ns();
 
         pending->retries++;
         pending->retry_ns += now - pending->host_begin;
@@ -857,8 +832,8 @@ bool tc4x_timeline_mmio_begin(CPUState *cpu, uint64_t addr, uint64_t value,
     pending->waiting_resume = false;
     pending->value = value;
     pending->host_begin = now;
-    pending->host_raw_begin = host_monotonic_raw_ns();
-    pending->cpu_begin = thread_cpu_ns();
+    pending->host_raw_begin = trace_monotonic_raw_ns();
+    pending->cpu_begin = trace_thread_cpu_ns();
     pending->thread_id_begin = qemu_get_thread_id();
     pending->last_cpu_mark = pending->cpu_begin;
     pending->virtual_begin = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -884,16 +859,16 @@ bool tc4x_timeline_mmio_begin(CPUState *cpu, uint64_t addr, uint64_t value,
 void tc4x_timeline_mmio_prepare_start(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].prepare_start = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].prepare_start_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].prepare_start = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].prepare_start_cpu = trace_thread_cpu_ns();
     }
 }
 
 void tc4x_timeline_mmio_prepare_done(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].prepare_done = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].prepare_done_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].prepare_done = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].prepare_done_cpu = trace_thread_cpu_ns();
     }
 }
 
@@ -906,8 +881,8 @@ void tc4x_timeline_mmio_resolve_done(CPUState *cpu, const char *mr_name,
         return;
     }
     pending = &mmio_pending[cpu->cpu_index];
-    pending->resolve_done = host_monotonic_ns();
-    pending->resolve_done_cpu = thread_cpu_ns();
+    pending->resolve_done = trace_monotonic_ns();
+    pending->resolve_done_cpu = trace_thread_cpu_ns();
     pending->mr_offset = mr_offset;
     g_strlcpy(pending->mr_name, mr_name ? mr_name : "",
               sizeof(pending->mr_name));
@@ -916,32 +891,32 @@ void tc4x_timeline_mmio_resolve_done(CPUState *cpu, const char *mr_name,
 void tc4x_timeline_mmio_lock_start(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].lock_start = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].lock_start_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].lock_start = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].lock_start_cpu = trace_thread_cpu_ns();
     }
 }
 
 void tc4x_timeline_mmio_lock_done(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].lock_done = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].lock_done_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].lock_done = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].lock_done_cpu = trace_thread_cpu_ns();
     }
 }
 
 void tc4x_timeline_mmio_callback_start(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].callback_start = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].callback_start_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].callback_start = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].callback_start_cpu = trace_thread_cpu_ns();
     }
 }
 
 void tc4x_timeline_mmio_callback_done(CPUState *cpu)
 {
     if (tc4x_timeline_mmio_active(cpu)) {
-        mmio_pending[cpu->cpu_index].callback_done = host_monotonic_ns();
-        mmio_pending[cpu->cpu_index].callback_done_cpu = thread_cpu_ns();
+        mmio_pending[cpu->cpu_index].callback_done = trace_monotonic_ns();
+        mmio_pending[cpu->cpu_index].callback_done_cpu = trace_thread_cpu_ns();
     }
 }
 
@@ -955,9 +930,9 @@ void tc4x_timeline_mmio_end(CPUState *cpu)
         return;
     }
     pending = &mmio_pending[cpu->cpu_index];
-    pending->host_end = host_monotonic_ns();
-    pending->host_raw_end = host_monotonic_raw_ns();
-    pending->cpu_end = thread_cpu_ns();
+    pending->host_end = trace_monotonic_ns();
+    pending->host_raw_end = trace_monotonic_raw_ns();
+    pending->cpu_end = trace_thread_cpu_ns();
     pending->thread_id_end = qemu_get_thread_id();
     pending->virtual_end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     seq = qatomic_fetch_inc(&mmio_record_count);
@@ -1263,42 +1238,4 @@ static void __attribute__((destructor)) tc4x_timeline_fini(void)
     g_free(records);
     g_free(mmio_records);
     g_free(timeline_path);
-}
-
-/*
- * Instrument scalar peripheral accesses in TriCore-generated code only.
- * A failed access skips the completion helper. Do not carry its sample
- * over to the next instruction or issue a second device transaction.
- */
-void HELPER(tc4x_mmio_begin)(CPUTriCoreState *env, uint32_t pc,
-                             uint32_t addr, uint32_t size, uint32_t write)
-{
-    CPUState *cpu = env_cpu(env);
-
-    if (addr < 0xe0000000u) {
-        tc4x_timeline_mmio_cancel(cpu);
-        return;
-    }
-    tc4x_timeline_mmio_set_pc(cpu, pc);
-    if (tc4x_timeline_mmio_begin(cpu, addr, 0, size, write)) {
-        hwaddr offset, len = size;
-        MemoryRegion *mr = address_space_translate(cpu_get_address_space(cpu, 0),
-            addr, &offset, &len, write, MEMTXATTRS_UNSPECIFIED);
-
-        tc4x_timeline_mmio_resolve_done(cpu, memory_region_name(mr), offset);
-    }
-}
-
-void HELPER(tc4x_mmio_end)(CPUTriCoreState *env, uint64_t value)
-{
-    CPUState *cpu = env_cpu(env);
-
-    if (tc4x_timeline_mmio_active(cpu)) {
-        TC4xMmioPending *pending = &mmio_pending[cpu->cpu_index];
-
-        pending->value = extract64(value, 0, pending->size * 8);
-        /* The first-access table is shared by all six vCPUs. */
-        BQL_LOCK_GUARD();
-        tc4x_timeline_mmio_end(cpu);
-    }
 }

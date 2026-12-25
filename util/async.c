@@ -24,11 +24,27 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/trace-clock.h"
 #include "qapi/error.h"
 #include "qemu/aio.h"
 #include "block/thread-pool.h"
 #include "block/graph-lock.h"
 #include "qemu/main-loop.h"
+
+static bool aio_notify_coalesce;
+static int64_t aio_notify_trace_threshold_ns;
+
+static void __attribute__((constructor)) aio_notify_trace_init(void)
+{
+    const char *threshold;
+
+    aio_notify_coalesce = getenv("TC4X_AIO_NOTIFY_COALESCE") != NULL;
+    threshold = getenv("TC4X_AIO_NOTIFY_TRACE_US");
+    if (threshold) {
+        aio_notify_trace_threshold_ns =
+            MAX(1, g_ascii_strtoll(threshold, NULL, 10)) * 1000;
+    }
+}
 #include "qemu/mem-reentrancy.h"
 #include "qemu/atomic.h"
 #include "qemu/lockcnt.h"
@@ -322,6 +338,19 @@ aio_ctx_prepare(GSource *source, gint    *timeout)
         *timeout = 0;
     }
 
+    /*
+     * A notification issued while notify_me was clear need not have written
+     * the notifier.  With coalescing enabled, later notifications may then
+     * omit that write too.  Do not block with such a notification outstanding:
+     * check() must first accept it, just as aio_poll() does before blocking.
+     */
+    if (*timeout != 0 && aio_notify_coalesce &&
+        qatomic_read(&ctx->notified)) {
+        *timeout = 0;
+        /* GLib skips check() for a source already declared ready. */
+        return false;
+    }
+
     return *timeout == 0;
 }
 
@@ -464,20 +493,48 @@ LinuxAioState *aio_get_linux_aio(AioContext *ctx)
 
 void aio_notify(AioContext *ctx)
 {
+    bool was_notified;
+    bool wake;
+    int64_t trace_start_ns = aio_notify_trace_threshold_ns ?
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    int64_t trace_start_cpu_ns = aio_notify_trace_threshold_ns ?
+        trace_thread_cpu_ns() : 0;
+    int64_t phase_cpu_ns = trace_start_cpu_ns;
+
     /*
      * Write e.g. ctx->bh_list before writing ctx->notified.  Pairs with
      * smp_mb() in aio_notify_accept().
      */
     smp_wmb();
-    qatomic_set(&ctx->notified, true);
+    was_notified = qatomic_xchg(&ctx->notified, true);
 
     /*
      * Write ctx->notified (and also ctx->bh_list) before reading ctx->notify_me.
      * Pairs with smp_mb() in aio_ctx_prepare or aio_poll.
      */
     smp_mb();
-    if (qatomic_read(&ctx->notify_me)) {
+    wake = qatomic_read(&ctx->notify_me) &&
+           (!aio_notify_coalesce || !was_notified);
+    if (aio_notify_trace_threshold_ns) {
+        phase_cpu_ns = trace_thread_cpu_ns();
+    }
+    if (wake) {
         event_notifier_set(&ctx->notifier);
+    }
+    if (aio_notify_trace_threshold_ns) {
+        int64_t end_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int64_t end_cpu_ns = trace_thread_cpu_ns();
+
+        if (end_ns - trace_start_ns >= aio_notify_trace_threshold_ns) {
+            fprintf(stderr, "AIONOTIFYTRACE notify_me=%u was=%u wake=%u "
+                    "coalesce=%u atomic_cpu_ns=%" PRId64
+                    " wake_cpu_ns=%" PRId64 " total_ns=%" PRId64
+                    " total_cpu_ns=%" PRId64 "\n",
+                    qatomic_read(&ctx->notify_me), was_notified, wake,
+                    aio_notify_coalesce, phase_cpu_ns - trace_start_cpu_ns,
+                    end_cpu_ns - phase_cpu_ns, end_ns - trace_start_ns,
+                    end_cpu_ns - trace_start_cpu_ns);
+        }
     }
 }
 

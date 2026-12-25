@@ -18,6 +18,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/tc4x_task_mmio_diag.h"
+#include "system/tc4x_irq_window_diag.h"
+#include "system/tc4x_timeline.h"
+#include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/target-info.h"
 #include "accel/tcg/cpu-loop.h"
@@ -27,6 +31,7 @@
 #include "exec/page-protection.h"
 #include "system/memory.h"
 #include "system/physmem.h"
+#include "system/runstate.h"
 #include "accel/tcg/cpu-ldst-common.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/cputlb.h"
@@ -159,6 +164,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
         qatomic_set(&jc->array[i0 + i].tb, NULL);
+        qatomic_set(&jc->victim[i0 + i].tb, NULL);
     }
 }
 
@@ -367,9 +373,9 @@ static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
     }
 }
 
-static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+static void tlb_flush_by_mmuidx_work(CPUState *cpu, MMUIdxMap asked,
+                                     bool flush_jmp_cache)
 {
-    MMUIdxMap asked = data.host_int;
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
@@ -391,7 +397,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
 
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 
-    tcg_flush_jmp_cache(cpu);
+    if (flush_jmp_cache) {
+        tcg_flush_jmp_cache_tlb(cpu);
+    }
 
     if (to_clean == ALL_MMUIDX_BITS) {
         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
@@ -405,6 +413,18 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
                         ctpop16(asked & ~to_clean));
         }
     }
+}
+
+static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tlb_flush_by_mmuidx_work(cpu, data.host_int, true);
+}
+
+void tlb_flush_keep_jmp_cache(CPUState *cpu)
+{
+    /* Only attribute-context switches with a complete TB key may use this.
+     * No address remapping or permission-table mutation is allowed here. */
+    tlb_flush_by_mmuidx_work(cpu, ALL_MMUIDX_BITS, false);
 }
 
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
@@ -741,7 +761,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
      * longer to clear each entry individually than it will to clear it all.
      */
     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
-        tcg_flush_jmp_cache(cpu);
+        tcg_flush_jmp_cache_tlb(cpu);
         return;
     }
 
@@ -1314,7 +1334,10 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
         CPUTLBEntry *vtlb = &cpu->neg.tlb.d[mmu_idx].vtable[vidx];
         uint64_t cmp = tlb_read_idx(vtlb, access_type);
 
-        if (cmp == page) {
+        /* Slow-path metadata is swapped with the entry and is still
+         * honored by all callers. Keep INVALID and NOTDIRTY in the match;
+         * only FORCE_SLOW does not prevent reuse of a valid translation. */
+        if ((cmp & ~TLB_FORCE_SLOW) == page) {
             /* Found entry in victim tlb, swap tlb and iotlb.  */
             CPUTLBEntry tmptlb, *tlb = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
 
@@ -1472,6 +1495,19 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
     }
 
     return flags;
+}
+
+int probe_access_flags_nodirty(CPUArchState *env, vaddr addr, int size,
+                               MMUAccessType access_type, int mmu_idx,
+                               bool nonfault, void **phost,
+                               uintptr_t retaddr)
+{
+    CPUTLBEntryFull *full;
+
+    g_assert(-(addr | TARGET_PAGE_MASK) >= size);
+    return probe_access_internal(env_cpu(env), addr, size, access_type,
+                                 mmu_idx, nonfault, phost, &full, retaddr,
+                                 true);
 }
 
 void *probe_access(CPUArchState *env, vaddr addr, int size,
@@ -1793,6 +1829,48 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * Probe for an atomic operation.  Do not allow unaligned operations,
  * or io operations to proceed.  Return the host address.
  */
+/* Diagnostic: classify stop-the-world atomic fallbacks, no side effects. */
+static bool atomic_profile_enabled;
+static struct { vaddr addr; uint64_t count; unsigned size, flags; } atomic_profile[8][256];
+static uint64_t atomic_profile_overflow[8];
+static void atomic_profile_dump(void)
+{
+    for (unsigned c = 0; c < 8; c++) {
+        for (unsigned n = 0; n < 256; n++) {
+            if (!atomic_profile[c][n].count) { continue; }
+            fprintf(stderr, "ATOMICFALLBACK core=%u addr=%" PRIx64
+                    " size=%u count=%" PRIu64 " flags=%x\n", c,
+                    (uint64_t)atomic_profile[c][n].addr,
+                    atomic_profile[c][n].size, atomic_profile[c][n].count,
+                    atomic_profile[c][n].flags);
+        }
+        fprintf(stderr, "ATOMICOVERFLOW core=%u count=%" PRIu64 "\n",
+                c, atomic_profile_overflow[c]);
+    }
+}
+static void __attribute__((constructor)) atomic_profile_init(void)
+{
+    atomic_profile_enabled = getenv("TC4X_ATOMIC_PROFILE") != NULL;
+    if (atomic_profile_enabled) { atexit(atomic_profile_dump); }
+}
+static void atomic_profile_record(CPUState *cpu, vaddr addr, unsigned size,
+                                   unsigned flags)
+{
+    unsigned c = cpu->cpu_index, n = ((addr >> 2) ^ (addr >> 12)) & 255;
+    if (c >= 8) { return; }
+    for (unsigned i = 0; i < 256; i++, n = (n + 1) & 255) {
+        if (!atomic_profile[c][n].count ||
+            (atomic_profile[c][n].addr == addr && atomic_profile[c][n].size == size)) {
+            atomic_profile[c][n].addr = addr;
+            atomic_profile[c][n].size = size;
+            atomic_profile[c][n].flags |= flags;
+            atomic_profile[c][n].count++;
+            return;
+        }
+    }
+    atomic_profile_overflow[c]++;
+}
+
 static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
                                int size, uintptr_t retaddr)
 {
@@ -1896,6 +1974,9 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
     return hostaddr;
 
  stop_the_world:
+    if (unlikely(atomic_profile_enabled)) {
+        atomic_profile_record(cpu, addr, size, tlb_addr & TLB_FLAGS_MASK);
+    }
     cpu_loop_exit_atomic(cpu, retaddr);
 }
 
@@ -1946,8 +2027,14 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_BE;
 
+        if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+            tc4x_timeline_mmio_callback_start(cpu);
+        }
         r = memory_region_dispatch_read(mr, mr_offset, &val,
                                         this_mop, full->attrs);
+        if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+            tc4x_timeline_mmio_callback_done(cpu);
+        }
         if (unlikely(r != MEMTX_OK)) {
             io_failed(cpu, full, addr, this_size, type, mmu_idx, r, ra);
         }
@@ -1964,6 +2051,91 @@ static uint64_t int_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     return ret_be;
 }
 
+
+/* Diagnostic only: per-address lock wait and service cost, output on exit. */
+static bool mmio_diag_enabled;
+static bool mmio_diag_registered;
+static bool mmio_diag_dumped;
+static struct { uint64_t addr, count, wait, service; } mmio_diag[8][512];
+static uint64_t mmio_diag_overflow[8];
+static void mmio_diag_dump(void)
+{
+    fprintf(stderr, "MMIOPROFILE_BEGIN\n");
+    for (unsigned c = 0; c < 8; c++) {
+        for (unsigned n = 0; n < 512; n++) {
+            if (!mmio_diag[c][n].count) { continue; }
+            fprintf(stderr, "MMIOPROFILE core=%u addr=%" PRIx64
+                    " count=%" PRIu64 " wait_ns=%" PRIu64 " service_ns=%" PRIu64 "\n",
+                    c, mmio_diag[c][n].addr, mmio_diag[c][n].count,
+                    mmio_diag[c][n].wait, mmio_diag[c][n].service);
+        }
+        fprintf(stderr, "MMIOOVERFLOW core=%u count=%" PRIu64 "\n", c, mmio_diag_overflow[c]);
+    }
+}
+static void mmio_diag_atexit(void)
+{
+    if (!mmio_diag_dumped) {
+        mmio_diag_dumped = true;
+        mmio_diag_dump();
+    }
+}
+static void mmio_diag_vm_state(void *opaque, bool running, RunState state)
+{
+    (void)opaque;
+    (void)state;
+    if (mmio_diag_enabled) {
+        fprintf(stderr, "MMIOPROFILE_VMSTATE running=%u\n", running);
+        fflush(stderr);
+    }
+    if (!running && !mmio_diag_dumped) {
+        mmio_diag_dumped = true;
+        mmio_diag_dump();
+        fflush(stderr);
+    }
+}
+static void __attribute__((constructor)) mmio_diag_init(void)
+{
+    mmio_diag_enabled = getenv("TC4X_MMIO_PROFILE") != NULL;
+    if (mmio_diag_enabled) { atexit(mmio_diag_atexit); }
+    if (mmio_diag_enabled) {
+        fprintf(stderr, "MMIOPROFILE_INIT\n");
+        fflush(stderr);
+    }
+}
+static void mmio_diag_record(CPUState *cpu, vaddr addr, uint64_t wait,
+                             uint64_t service)
+{
+    unsigned c = cpu->cpu_index;
+    unsigned n = ((addr >> 2) ^ (addr >> 12)) & 511;
+    if (c >= 8) { return; }
+    if (!mmio_diag_registered) {
+        qemu_add_vm_change_state_handler(mmio_diag_vm_state, NULL);
+        mmio_diag_registered = true;
+    }
+    /* MMIO still holds BQL, including all permission checks and callbacks. */
+    for (unsigned i = 0; i < 512; i++, n = (n + 1) & 511) {
+        if (!mmio_diag[c][n].count || mmio_diag[c][n].addr == addr) {
+            mmio_diag[c][n].addr = addr;
+            mmio_diag[c][n].count++;
+            mmio_diag[c][n].wait += wait;
+            mmio_diag[c][n].service += service;
+            return;
+        }
+    }
+    mmio_diag_overflow[c]++;
+}
+
+/* Generic code remains target independent; an absent observer costs no clocks. */
+bool (*tc4x_task_mmio_begin_cb)(CPUState *cpu, uint64_t addr, bool write);
+void (*tc4x_task_mmio_end_cb)(CPUState *cpu, uint64_t addr, bool write);
+void (*tc4x_task_mmio_locked_cb)(CPUState *cpu, bool lockless);
+#define TASK_MMIO_LOCKED(lockless) do { if (task_mmio) { \
+    tc4x_task_mmio_locked_cb(cpu, lockless); } } while (0)
+#define TASK_MMIO_BEGIN(is_write) bool task_mmio = tc4x_task_mmio_begin_cb && \
+    tc4x_task_mmio_begin_cb(cpu, addr, is_write)
+#define TASK_MMIO_END(is_write) do { if (task_mmio) { \
+    tc4x_task_mmio_end_cb(cpu, addr, is_write); } } while (0)
+
 static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
                                uint64_t ret_be, vaddr addr, int size,
                                int mmu_idx, MMUAccessType type, uintptr_t ra)
@@ -1971,15 +2143,91 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegionSection *section;
     MemoryRegion *mr;
     hwaddr mr_offset;
+    uint64_t result, started = 0, locked = 0;
+    bool probe_active = false;
 
     tcg_debug_assert(size > 0 && size <= 8);
 
+    if (unlikely(tc4x_irq_window_is_enabled)) {
+        tc4x_irq_window_event(5, addr);
+    }
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_prepare_start(cpu);
+    }
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_prepare_done(cpu);
+    }
     mr = section->mr;
+    if (unlikely(mr->subpage)) {
+        mr = memory_region_resolve_lockless_subpage(mr, &mr_offset,
+                                                    size, false);
+    }
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_resolve_done(cpu, mr->name, mr_offset);
+        probe_active = tc4x_timeline_mmio_active(cpu);
+    }
+    TASK_MMIO_BEGIN(false);
 
+    if (mr->lockless_io && mr->ops->read_with_attrs) {
+        uint64_t service_start = 0;
+
+        if (unlikely(mmio_diag_enabled)) {
+            service_start = get_clock();
+        }
+        TASK_MMIO_LOCKED(true);
+        result = int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                                type, ra, mr, mr_offset);
+        if (unlikely(mmio_diag_enabled)) {
+            mmio_diag_record(cpu, addr, 0, get_clock() - service_start);
+        }
+        TASK_MMIO_END(false);
+        if (unlikely(tc4x_irq_window_is_enabled)) {
+            tc4x_irq_window_event(6, addr);
+        }
+        if (probe_active) {
+            tc4x_timeline_mmio_end(cpu);
+        }
+        return result;
+    }
+    if (probe_active) {
+        bool took_bql = false;
+
+        tc4x_timeline_mmio_lock_start(cpu);
+        if (!bql_locked()) {
+            bql_lock();
+            took_bql = true;
+        }
+        tc4x_timeline_mmio_lock_done(cpu);
+        TASK_MMIO_LOCKED(false);
+        result = int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                                type, ra, mr, mr_offset);
+        if (took_bql) {
+            bql_unlock();
+        }
+        TASK_MMIO_END(false);
+        if (unlikely(tc4x_irq_window_is_enabled)) {
+            tc4x_irq_window_event(6, addr);
+        }
+        if (probe_active) {
+            tc4x_timeline_mmio_end(cpu);
+        }
+        return result;
+    }
+    if (unlikely(mmio_diag_enabled)) { started = get_clock(); }
     BQL_LOCK_GUARD();
-    return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
-                           type, ra, mr, mr_offset);
+    if (unlikely(mmio_diag_enabled)) { locked = get_clock(); }
+    TASK_MMIO_LOCKED(false);
+    result = int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                            type, ra, mr, mr_offset);
+    if (unlikely(mmio_diag_enabled)) {
+        mmio_diag_record(cpu, addr, locked - started, get_clock() - locked);
+    }
+    TASK_MMIO_END(false);
+    if (unlikely(tc4x_irq_window_is_enabled)) {
+        tc4x_irq_window_event(6, addr);
+    }
+    return result;
 }
 
 static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
@@ -1995,6 +2243,10 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
     mr = section->mr;
+    if (unlikely(mr->subpage)) {
+        mr = memory_region_resolve_lockless_subpage(mr, &mr_offset,
+                                                    size, false);
+    }
 
     BQL_LOCK_GUARD();
     a = int_ld_mmio_beN(cpu, full, ret_be, addr, size - 8, mmu_idx,
@@ -2327,14 +2579,24 @@ static uint32_t do_ld4_mmu(CPUState *cpu, vaddr addr, MemOpIdx oi,
 {
     MMULookupLocals l;
     bool crosspage;
+    bool timeline_probe = unlikely(tc4x_timeline_mmio_probe_enabled());
     uint32_t ret;
 
+    if (timeline_probe) {
+        tc4x_timeline_mmio_begin(cpu, addr, 0, 4, false);
+    }
     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, access_type, &l);
     if (likely(!crosspage)) {
+        if (timeline_probe && !(l.page[0].flags & TLB_MMIO)) {
+            tc4x_timeline_mmio_cancel(cpu);
+        }
         return do_ld_4(cpu, &l.page[0], l.mmu_idx, access_type, l.memop, ra);
     }
 
+    if (timeline_probe) {
+        tc4x_timeline_mmio_cancel(cpu);
+    }
     ret = do_ld_beN(cpu, &l.page[0], 0, l.mmu_idx, access_type, l.memop, ra);
     ret = do_ld_beN(cpu, &l.page[1], ret, l.mmu_idx, access_type, l.memop, ra);
     if ((l.memop & MO_BSWAP) == MO_LE) {
@@ -2459,9 +2721,18 @@ static uint64_t int_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
         this_size = 1 << this_mop;
         this_mop |= MO_LE;
 
+        if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+            tc4x_timeline_mmio_callback_start(cpu);
+        }
         r = memory_region_dispatch_write(mr, mr_offset, val_le,
                                          this_mop, full->attrs);
+        if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+            tc4x_timeline_mmio_callback_done(cpu);
+        }
         if (unlikely(r != MEMTX_OK)) {
+            /* An unlocked device may reject the write. CPU transaction
+             * failure handling can inject an asynchronous interrupt. */
+            BQL_LOCK_GUARD();
             io_failed(cpu, full, addr, this_size, MMU_DATA_STORE,
                       mmu_idx, r, ra);
         }
@@ -2485,15 +2756,110 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     MemoryRegionSection *section;
     hwaddr mr_offset;
     MemoryRegion *mr;
+    uint64_t result;
+    bool probe_active = false;
+    uint64_t diag_started = 0, diag_locked = 0;
 
     tcg_debug_assert(size > 0 && size <= 8);
 
+    if (unlikely(tc4x_irq_window_is_enabled)) {
+        tc4x_irq_window_event(7, addr);
+    }
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_prepare_start(cpu);
+    }
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_prepare_done(cpu);
+    }
     mr = section->mr;
+    if (unlikely(mr->subpage)) {
+        mr = memory_region_resolve_lockless_subpage(mr, &mr_offset,
+                                                    size, true);
+    }
+    if (unlikely(tc4x_timeline_mmio_probe_is_enabled)) {
+        tc4x_timeline_mmio_resolve_done(cpu, mr->name, mr_offset);
+        probe_active = tc4x_timeline_mmio_active(cpu);
+    }
+    TASK_MMIO_BEGIN(true);
 
+    /* Devices declaring lockless I/O serialize their own write state.
+     * Wide/split transactions retain the existing BQL path below. */
+    if (size == 4 && !(addr & 3) && mr->lockless_io &&
+        mr->ops->write_with_attrs) {
+        uint64_t service_start = 0;
+
+        if (unlikely(mmio_diag_enabled)) {
+            service_start = get_clock();
+        }
+        TASK_MMIO_LOCKED(true);
+        result = int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                                ra, mr, mr_offset);
+        if (unlikely(mmio_diag_enabled)) {
+            mmio_diag_record(cpu, addr, 0, get_clock() - service_start);
+        }
+        TASK_MMIO_END(true);
+        if (unlikely(tc4x_irq_window_is_enabled)) {
+            tc4x_irq_window_event(8, addr);
+        }
+        if (probe_active) {
+            tc4x_timeline_mmio_end(cpu);
+        }
+        return result;
+    }
+    if (probe_active) {
+        bool took_bql = false;
+
+        if (unlikely(mmio_diag_enabled)) {
+            diag_started = get_clock();
+        }
+        tc4x_timeline_mmio_lock_start(cpu);
+        if (!bql_locked()) {
+            bql_lock();
+            took_bql = true;
+        }
+        tc4x_timeline_mmio_lock_done(cpu);
+        if (unlikely(mmio_diag_enabled)) {
+            diag_locked = get_clock();
+        }
+        TASK_MMIO_LOCKED(false);
+        result = int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                                ra, mr, mr_offset);
+        if (took_bql) {
+            bql_unlock();
+        }
+        if (unlikely(mmio_diag_enabled)) {
+            mmio_diag_record(cpu, addr, diag_locked - diag_started,
+                             get_clock() - diag_locked);
+        }
+        TASK_MMIO_END(true);
+        if (unlikely(tc4x_irq_window_is_enabled)) {
+            tc4x_irq_window_event(8, addr);
+        }
+        if (probe_active) {
+            tc4x_timeline_mmio_end(cpu);
+        }
+        return result;
+    }
+    if (unlikely(mmio_diag_enabled)) {
+        diag_started = get_clock();
+    }
     BQL_LOCK_GUARD();
-    return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
-                           ra, mr, mr_offset);
+    if (unlikely(mmio_diag_enabled)) {
+        diag_locked = get_clock();
+    }
+    TASK_MMIO_LOCKED(false);
+    result = int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                            ra, mr, mr_offset);
+    if (unlikely(mmio_diag_enabled)) {
+        mmio_diag_record(cpu, addr, diag_locked - diag_started,
+                         get_clock() - diag_locked);
+    }
+    TASK_MMIO_END(true);
+    if (unlikely(tc4x_irq_window_is_enabled)) {
+        tc4x_irq_window_event(8, addr);
+    }
+    return result;
 }
 
 static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
@@ -2508,6 +2874,10 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
     mr = section->mr;
+    if (unlikely(mr->subpage)) {
+        mr = memory_region_resolve_lockless_subpage(mr, &mr_offset,
+                                                    size, true);
+    }
 
     BQL_LOCK_GUARD();
     int_st_mmio_leN(cpu, full, int128_getlo(val_le), addr, 8,
@@ -2726,14 +3096,24 @@ static void do_st4_mmu(CPUState *cpu, vaddr addr, uint32_t val,
 {
     MMULookupLocals l;
     bool crosspage;
+    bool timeline_probe = unlikely(tc4x_timeline_mmio_probe_enabled());
 
+    if (timeline_probe) {
+        tc4x_timeline_mmio_begin(cpu, addr, val, 4, true);
+    }
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
     if (likely(!crosspage)) {
+        if (timeline_probe && !(l.page[0].flags & TLB_MMIO)) {
+            tc4x_timeline_mmio_cancel(cpu);
+        }
         do_st_4(cpu, &l.page[0], val, l.mmu_idx, l.memop, ra);
         return;
     }
 
+    if (timeline_probe) {
+        tc4x_timeline_mmio_cancel(cpu);
+    }
     /* Swap to little endian for simplicity, then store by bytes. */
     if ((l.memop & MO_BSWAP) != MO_LE) {
         val = bswap32(val);

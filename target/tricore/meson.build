@@ -3,7 +3,6 @@ tricore_ss.add(files(
   'cpu.c',
   'interrupt.c',
   'cpu_helper.c',
-  'tc4x_timeline.c',
   'fpu_helper.c',
   'helper.c',
   'mpu.c',

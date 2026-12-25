@@ -3682,7 +3682,7 @@ reachable_code_pass(TCGContext *s)
 /* For liveness_pass_1, the register preferences for a given temp.  */
 static inline TCGRegSet *la_temp_pref(TCGTemp *ts)
 {
-    return ts->state_ptr;
+    return &ts->pref;
 }
 
 /* For liveness_pass_1, reset the preferences for a given temp to the
@@ -3906,11 +3906,13 @@ liveness_pass_1(TCGContext *s)
     int nb_globals = s->nb_globals;
     int nb_temps = s->nb_temps;
     TCGOp *op, *op_prev;
-    TCGRegSet *prefs;
 
-    prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
+    /*
+     * state_ptr remains a per-pass "seen by liveness" marker for newly
+     * materialized constants.  Preferences themselves live in TCGTemp.
+     */
     for (int i = 0; i < nb_temps; ++i) {
-        s->temps[i].state_ptr = prefs + i;
+        s->temps[i].state_ptr = &s->temps[i];
     }
 
     /* ??? Should be redundant with the exit_tb that ends the TB.  */
@@ -4106,9 +4108,10 @@ liveness_pass_1(TCGContext *s)
                 if (ts->state_ptr == NULL) {
                     tcg_debug_assert(temp_idx(ts) == nb_temps);
                     nb_temps++;
-                    ts->state_ptr = tcg_malloc(sizeof(TCGRegSet));
                     ts->state = TS_DEAD;
                     la_reset_pref(ts);
+                    /* Mark this temp as initialized for liveness_pass_1. */
+                    ts->state_ptr = ts;
                 }
                 op->args[2] = temp_arg(ts);
                 op->opc = opc = INDEX_op_add;

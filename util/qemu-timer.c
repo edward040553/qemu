@@ -23,9 +23,11 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/trace-clock.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qemu/lockable.h"
+#include "qemu/thread.h"
 #include "system/cpu-timers.h"
 #include "exec/icount.h"
 #include "system/replay.h"
@@ -57,6 +59,116 @@ typedef struct QEMUClock {
 
 QEMUTimerListGroup main_loop_tlg;
 static QEMUClock qemu_clocks[QEMU_CLOCK_MAX];
+/* Analysis-only counters: no output or guest-state changes during execution. */
+static bool timer_diag_enabled;
+static uintptr_t timer_diag_cb[256];
+static uint64_t timer_diag_count[256][QEMU_CLOCK_MAX];
+static void timer_diag_record(QEMUTimerCB *cb, QEMUClockType type)
+{
+    uintptr_t key = (uintptr_t)cb;
+    unsigned slot = (key >> 4) & 255;
+    for (unsigned i = 0; i < 256; i++) {
+        uintptr_t found = qatomic_cmpxchg(&timer_diag_cb[slot], 0, key);
+        if (!found || found == key) {
+            qatomic_inc(&timer_diag_count[slot][type]);
+            return;
+        }
+        slot = (slot + 1) & 255;
+    }
+}
+static void timer_diag_dump(void)
+{
+    fprintf(stderr, "TIMERDIAG anchor=%p\n", qemu_clock_get_ns);
+    for (unsigned i = 0; i < 256; i++) {
+        for (unsigned type = 0; type < QEMU_CLOCK_MAX; type++) {
+            if (timer_diag_count[i][type]) {
+                fprintf(stderr, "TIMERDIAG cb=%p clock=%u count=%" PRIu64 "\n",
+                        (void *)timer_diag_cb[i], type, timer_diag_count[i][type]);
+            }
+        }
+    }
+}
+
+typedef struct TimerLatencyEvent {
+    QEMUTimerCB *cb;
+    void *opaque;
+    int64_t start_ns, end_ns;
+    int64_t cpu_start_ns, cpu_end_ns;
+    int64_t virtual_ns;
+    int thread_id;
+    unsigned clock_type;
+} TimerLatencyEvent;
+
+#define TIMER_LATENCY_EVENTS 512
+static TimerLatencyEvent timer_latency_events[TIMER_LATENCY_EVENTS];
+static uint64_t timer_latency_sequence;
+static int64_t timer_latency_threshold_ns = 500000;
+static bool timer_latency_enabled;
+static int64_t timer_mod_trace_threshold_ns;
+
+static void timer_latency_record(QEMUTimerCB *cb, void *opaque,
+                                 QEMUClockType type, int64_t start_ns,
+                                 int64_t end_ns, int64_t cpu_start_ns,
+                                 int64_t cpu_end_ns)
+{
+    int64_t duration_ns = end_ns - start_ns;
+    unsigned slot;
+
+    if (!timer_latency_enabled || duration_ns < timer_latency_threshold_ns) {
+        return;
+    }
+    slot = timer_latency_sequence++ % TIMER_LATENCY_EVENTS;
+    timer_latency_events[slot] = (TimerLatencyEvent) {
+        .cb = cb,
+        .opaque = opaque,
+        .start_ns = start_ns,
+        .end_ns = end_ns,
+        .cpu_start_ns = cpu_start_ns,
+        .cpu_end_ns = cpu_end_ns,
+        .virtual_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+        .thread_id = qemu_get_thread_id(),
+        .clock_type = type,
+    };
+}
+
+static void timer_latency_dump(void)
+{
+    unsigned count = MIN(timer_latency_sequence, TIMER_LATENCY_EVENTS);
+
+    fprintf(stderr, "TIMERLATENCY total=%" PRIu64 " kept=%u threshold_ns=%" PRId64
+            "\n", timer_latency_sequence, count, timer_latency_threshold_ns);
+    for (unsigned i = 0; i < count; i++) {
+        TimerLatencyEvent *event = &timer_latency_events[i];
+
+        fprintf(stderr, "TIMERLATECB cb=%p opaque=%p clock=%u thread=%d "
+                "start=%" PRId64 " duration=%" PRId64
+                " cpu_duration=%" PRId64 " virtual=%" PRId64 "\n",
+                (void *)event->cb, event->opaque, event->clock_type,
+                event->thread_id, event->start_ns,
+                event->end_ns - event->start_ns,
+                event->cpu_end_ns - event->cpu_start_ns,
+                event->virtual_ns);
+    }
+}
+
+static void __attribute__((constructor)) timer_latency_init(void)
+{
+    const char *threshold = getenv("TC4X_TIMER_LATENCY_US");
+    const char *mod_threshold = getenv("TC4X_TIMER_MOD_TRACE_US");
+
+    timer_latency_enabled = threshold != NULL;
+    if (timer_latency_enabled) {
+        int64_t threshold_us = MAX(1, g_ascii_strtoll(threshold, NULL, 10));
+
+        timer_latency_threshold_ns = threshold_us * 1000;
+        atexit(timer_latency_dump);
+    }
+    if (mod_threshold) {
+        timer_mod_trace_threshold_ns =
+            MAX(1, g_ascii_strtoll(mod_threshold, NULL, 10)) * 1000;
+    }
+}
+
 
 /* A QEMUTimerList is a list of timers attached to a clock. More
  * than one QEMUTimerList can be attached to each clock, for instance
@@ -69,6 +181,9 @@ struct QEMUTimerList {
     QEMUClock *clock;
     QemuMutex active_timers_lock;
     QEMUTimer *active_timers;
+    int64_t cached_expire;
+    bool cached_expire_enabled;
+    bool rearm_earlier_only;
     QLIST_ENTRY(QEMUTimerList) list;
     QEMUTimerListNotifyCB *notify_cb;
     void *notify_opaque;
@@ -103,11 +218,30 @@ QEMUTimerList *timerlist_new(QEMUClockType type,
     QEMUClock *clock = qemu_clock_ptr(type);
 
     timer_list = g_new0(QEMUTimerList, 1);
+    timer_list->rearm_earlier_only = getenv("TC4X_TIMER_REARM_EARLIER") != NULL;
+    timer_list->cached_expire = -1;
+    timer_list->cached_expire_enabled = getenv("TC4X_TIMER_HEAD_CACHE") != NULL;
     qemu_event_init(&timer_list->timers_done_ev, true);
     timer_list->clock = clock;
     timer_list->notify_cb = cb;
     timer_list->notify_opaque = opaque;
-    qemu_mutex_init(&timer_list->active_timers_lock);
+#ifdef __linux__
+    if (type == QEMU_CLOCK_VIRTUAL &&
+        getenv("TC4X_TIMER_PRIO_INHERIT")) {
+        /* A vCPU reprogramming its STM must serialize with the main loop.
+         * If a bounded real-time IRQ window blocks here, let its existing
+         * lock owner finish before lower-priority competing host work.
+         * No polling, deadline deferral, skipped callbacks or guest writes.
+         * Non-virtual queues and the default retain the normal mutex. */
+        qemu_mutex_init_pi_diagnostic(&timer_list->active_timers_lock);
+        if (getenv("TC4X_TIMER_LOCK_STATS")) {
+            fprintf(stderr, "TIMERLOCK virtual protocol=priority-inherit\n");
+        }
+    } else
+#endif
+    {
+        qemu_mutex_init(&timer_list->active_timers_lock);
+    }
     QLIST_INSERT_HEAD(&clock->timerlists, timer_list, list);
     return timer_list;
 }
@@ -186,6 +320,11 @@ bool timerlist_expired(QEMUTimerList *timer_list)
 {
     int64_t expire_time = 0;
 
+    if (timer_list->cached_expire_enabled) {
+        expire_time = qatomic_read(&timer_list->cached_expire);
+        return expire_time >= 0 &&
+               expire_time <= qemu_clock_get_ns(timer_list->clock->type);
+    }
     if (!qatomic_read(&timer_list->active_timers)) {
         return false;
     }
@@ -370,6 +509,18 @@ void timer_deinit(QEMUTimer *ts)
     ts->timer_list = NULL;
 }
 
+/* Publish only stable queue state while its lock is still held. Readers
+ * never dereference a timer object, which may be removed/freed concurrently.
+ * A modification becomes visible before its normal notification. */
+static void timerlist_publish_head(QEMUTimerList *timer_list)
+{
+    if (timer_list->cached_expire_enabled) {
+        qatomic_set(&timer_list->cached_expire,
+                    timer_list->active_timers ?
+                    timer_list->active_timers->expire_time : -1);
+    }
+}
+
 static void timer_del_locked(QEMUTimerList *timer_list, QEMUTimer *ts)
 {
     QEMUTimer **pt, *t;
@@ -438,9 +589,35 @@ static bool timer_mod_ns_locked(QEMUTimerList *timer_list,
     return pt == &timer_list->active_timers;
 }
 
+static bool timer_rearm_stats;
+static uint64_t timer_rearm_skipped, timer_rearm_sent;
+static void timer_rearm_dump(void)
+{
+    fprintf(stderr, "TIMERREARM sent=%" PRIu64 " skipped=%" PRIu64 "\n",
+            qatomic_read(&timer_rearm_sent), qatomic_read(&timer_rearm_skipped));
+}
+static void __attribute__((constructor)) timer_rearm_init(void)
+{
+    timer_rearm_stats = getenv("TC4X_TIMER_REARM_STATS") != NULL;
+    if (timer_rearm_stats) { atexit(timer_rearm_dump); }
+}
+
 static void timerlist_rearm(QEMUTimerList *timer_list)
 {
     timerlist_notify(timer_list);
+}
+
+static __thread unsigned timer_rearm_suppress_depth;
+
+void timer_rearm_suppress_begin(void)
+{
+    timer_rearm_suppress_depth++;
+}
+
+void timer_rearm_suppress_end(void)
+{
+    assert(timer_rearm_suppress_depth);
+    timer_rearm_suppress_depth--;
 }
 
 /* stop a timer, but do not dealloc it */
@@ -451,6 +628,7 @@ void timer_del(QEMUTimer *ts)
     if (timer_list) {
         qemu_mutex_lock(&timer_list->active_timers_lock);
         timer_del_locked(timer_list, ts);
+        timerlist_publish_head(timer_list);
         qemu_mutex_unlock(&timer_list->active_timers_lock);
     }
 }
@@ -461,14 +639,83 @@ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
 {
     QEMUTimerList *timer_list = ts->timer_list;
     bool rearm;
+    int64_t previous_head;
+    int64_t trace_start_ns = timer_mod_trace_threshold_ns ?
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+    int64_t trace_start_cpu_ns = timer_mod_trace_threshold_ns ?
+        trace_thread_cpu_ns() : 0;
+    int64_t phase_cpu_ns = 0;
+    int64_t wait_ns = 0;
+    int64_t delete_cpu_ns = 0;
+    int64_t insert_cpu_ns = 0;
+    int64_t locked_tail_cpu_ns = 0;
+    int64_t rearm_cpu_ns = 0;
+    unsigned list_length = 0;
 
     qemu_mutex_lock(&timer_list->active_timers_lock);
-    timer_del_locked(timer_list, ts);
-    rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
-    qemu_mutex_unlock(&timer_list->active_timers_lock);
+    if (timer_mod_trace_threshold_ns) {
+        QEMUTimer *cursor;
 
-    if (rearm) {
+        wait_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - trace_start_ns;
+        for (cursor = timer_list->active_timers; cursor; cursor = cursor->next) {
+            list_length++;
+        }
+        phase_cpu_ns = trace_thread_cpu_ns();
+    }
+    previous_head = timer_list->active_timers ?
+                    timer_list->active_timers->expire_time : -1;
+    timer_del_locked(timer_list, ts);
+    if (timer_mod_trace_threshold_ns) {
+        int64_t now_cpu_ns = trace_thread_cpu_ns();
+
+        delete_cpu_ns = now_cpu_ns - phase_cpu_ns;
+        phase_cpu_ns = now_cpu_ns;
+    }
+    rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
+    if (timer_mod_trace_threshold_ns) {
+        int64_t now_cpu_ns = trace_thread_cpu_ns();
+
+        insert_cpu_ns = now_cpu_ns - phase_cpu_ns;
+        phase_cpu_ns = now_cpu_ns;
+    }
+    /* An observer already waiting for the old head will wake no later than
+     * the new one. timer_del() likewise needs no later-deadline wake-up.
+     * Compare under the queue lock; always notify an empty list or an
+     * earlier deadline. Queue edits, callbacks and clock-enable notification
+     * retain their original behavior. Replay CPU-work returns false above. */
+    if (rearm && timer_list->rearm_earlier_only && previous_head >= 0 &&
+        ts->expire_time >= previous_head) {
+        rearm = false;
+        if (timer_rearm_stats) { qatomic_inc(&timer_rearm_skipped); }
+    }
+    if (rearm && timer_rearm_stats) { qatomic_inc(&timer_rearm_sent); }
+    timerlist_publish_head(timer_list);
+    qemu_mutex_unlock(&timer_list->active_timers_lock);
+    if (timer_mod_trace_threshold_ns) {
+        int64_t now_cpu_ns = trace_thread_cpu_ns();
+
+        locked_tail_cpu_ns = now_cpu_ns - phase_cpu_ns;
+        phase_cpu_ns = now_cpu_ns;
+    }
+
+    if (rearm && !timer_rearm_suppress_depth) {
         timerlist_rearm(timer_list);
+    }
+    if (timer_mod_trace_threshold_ns) {
+        int64_t end_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int64_t end_cpu_ns = trace_thread_cpu_ns();
+
+        rearm_cpu_ns = end_cpu_ns - phase_cpu_ns;
+        if (end_ns - trace_start_ns >= timer_mod_trace_threshold_ns) {
+            fprintf(stderr, "TIMERMODTRACE clock=%u list=%u wait_ns=%" PRId64
+                    " delete_cpu_ns=%" PRId64 " insert_cpu_ns=%" PRId64
+                    " locked_tail_cpu_ns=%" PRId64 " rearm_cpu_ns=%" PRId64
+                    " total_ns=%" PRId64 " total_cpu_ns=%" PRId64 "\n",
+                    timer_list->clock->type, list_length, wait_ns,
+                    delete_cpu_ns, insert_cpu_ns, locked_tail_cpu_ns,
+                    rearm_cpu_ns, end_ns - trace_start_ns,
+                    end_cpu_ns - trace_start_cpu_ns);
+        }
     }
 }
 
@@ -489,8 +736,9 @@ void timer_mod_anticipate_ns(QEMUTimer *ts, int64_t expire_time)
         } else {
             rearm = false;
         }
+        timerlist_publish_head(timer_list);
     }
-    if (rearm) {
+    if (rearm && !timer_rearm_suppress_depth) {
         timerlist_rearm(timer_list);
     }
 }
@@ -515,11 +763,16 @@ bool timer_expired(const QEMUTimer *timer_head, int64_t current_time)
     return timer_expired_ns(timer_head, current_time * timer_head->scale);
 }
 
-bool timerlist_run_timers(QEMUTimerList *timer_list)
+static bool timerlist_run_timers_bounded(QEMUTimerList *timer_list,
+                                         unsigned max_callbacks,
+                                         int64_t max_ns)
 {
     QEMUTimer *ts;
     int64_t current_time;
+    int64_t deadline = max_ns > 0 ?
+        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + max_ns : 0;
     bool progress = false;
+    unsigned callbacks = 0;
     QEMUTimerCB *cb;
     void *opaque;
 
@@ -583,6 +836,7 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
 
         /* remove timer from the list before calling the callback */
         timer_list->active_timers = ts->next;
+        timerlist_publish_head(timer_list);
         ts->next = NULL;
         ts->expire_time = -1;
         cb = ts->cb;
@@ -590,10 +844,27 @@ bool timerlist_run_timers(QEMUTimerList *timer_list)
 
         /* run the callback (the timer list can be modified) */
         qemu_mutex_unlock(&timer_list->active_timers_lock);
+        if (unlikely(timer_diag_enabled)) {
+            timer_diag_record(cb, timer_list->clock->type);
+        }
+        int64_t timer_start_ns = timer_latency_enabled ?
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        int64_t timer_start_cpu_ns = timer_latency_enabled ?
+            trace_thread_cpu_ns() : 0;
         cb(opaque);
+        if (timer_latency_enabled) {
+            timer_latency_record(cb, opaque, timer_list->clock->type,
+                                 timer_start_ns,
+                                 qemu_clock_get_ns(QEMU_CLOCK_REALTIME),
+                                 timer_start_cpu_ns, trace_thread_cpu_ns());
+        }
         qemu_mutex_lock(&timer_list->active_timers_lock);
 
         progress = true;
+        if ((max_callbacks && ++callbacks >= max_callbacks) ||
+            (deadline && qemu_clock_get_ns(QEMU_CLOCK_REALTIME) >= deadline)) {
+            break;
+        }
     }
     qemu_mutex_unlock(&timer_list->active_timers_lock);
 
@@ -602,9 +873,22 @@ out:
     return progress;
 }
 
+bool timerlist_run_timers(QEMUTimerList *timer_list)
+{
+    return timerlist_run_timers_bounded(timer_list, 0, 0);
+}
+
 bool qemu_clock_run_timers(QEMUClockType type)
 {
     return timerlist_run_timers(main_loop_tlg.tl[type]);
+}
+
+bool qemu_clock_run_timers_bounded(QEMUClockType type,
+                                   unsigned max_callbacks,
+                                   int64_t max_ns)
+{
+    return timerlist_run_timers_bounded(main_loop_tlg.tl[type],
+                                        max_callbacks, max_ns);
 }
 
 void timerlistgroup_init(QEMUTimerListGroup *tlg,
@@ -647,14 +931,35 @@ int64_t timerlistgroup_deadline_ns(QEMUTimerListGroup *tlg)
     return deadline;
 }
 
+static int64_t boot_clock_window = 3000000000LL;
+static int64_t boot_clock_boundary = 3000000000LL;
+static uint64_t boot_clock_scale_q30 = UINT64_C(1) << 30;
+
 int64_t qemu_clock_get_ns(QEMUClockType type)
 {
     switch (type) {
     case QEMU_CLOCK_REALTIME:
         return get_clock();
     default:
-    case QEMU_CLOCK_VIRTUAL:
-        return cpus_get_virtual_clock();
+    case QEMU_CLOCK_VIRTUAL: {
+        int64_t now = cpus_get_virtual_clock();
+        if (now < boot_clock_boundary &&
+            boot_clock_scale_q30 != UINT64_C(1) << 30) {
+            uint64_t lo, hi;
+
+            /*
+             * Startup clock scaling is on a very hot path.  Use a Q30
+             * fixed-point multiply instead of a runtime integer division.
+             * Scale factors are limited to 1/16..4 by qemu_init_clocks().
+             */
+            mulu64(&lo, &hi, MAX(now, 0), boot_clock_scale_q30);
+            return (hi << 34) | (lo >> 30);
+        }
+        if (now >= boot_clock_boundary) {
+            return now - boot_clock_boundary + boot_clock_window;
+        }
+        return now;
+    }
     case QEMU_CLOCK_HOST:
         return REPLAY_CLOCK(REPLAY_CLOCK_HOST, get_clock_realtime());
     case QEMU_CLOCK_VIRTUAL_RT:
@@ -670,6 +975,35 @@ static void qemu_virtual_clock_set_ns(int64_t time)
 void qemu_init_clocks(QEMUTimerListNotifyCB *notify_cb)
 {
     QEMUClockType type;
+    const char *divisor = getenv("TC4X_BOOT_CLOCK_DIVISOR");
+    const char *numerator = getenv("TC4X_BOOT_CLOCK_NUM");
+    const char *denominator = getenv("TC4X_BOOT_CLOCK_DEN");
+    const char *window = getenv("TC4X_BOOT_CLOCK_WINDOW_NS");
+    int64_t num = 1, den = 1;
+
+    if (divisor) {
+        den = MAX(1, g_ascii_strtoll(divisor, NULL, 10));
+    }
+    if (numerator) {
+        num = g_ascii_strtoll(numerator, NULL, 10);
+    }
+    if (denominator) {
+        den = g_ascii_strtoll(denominator, NULL, 10);
+    }
+    if (window) { boot_clock_window = MAX(1, g_ascii_strtoll(window, NULL, 10)); }
+    if (num < 1 || num > 4 || den < 1 || den > 16 ||
+        boot_clock_window > INT64_MAX / den) {
+        fprintf(stderr, "Invalid TC4X boot clock settings\n");
+        exit(EXIT_FAILURE);
+    }
+    boot_clock_scale_q30 = (uint64_t)(num << 30) / den;
+    boot_clock_boundary = boot_clock_window * den / num;
+    /* Analysis is opt-in: no shared atomic accounting on normal callbacks. */
+    const char *timer_diag = getenv("TC4X_TIMER_DIAG");
+    timer_diag_enabled = timer_diag && !strcmp(timer_diag, "1");
+    if (timer_diag_enabled) {
+        atexit(timer_diag_dump);
+    }
     for (type = 0; type < QEMU_CLOCK_MAX; type++) {
         qemu_clock_init(type, notify_cb);
     }

@@ -89,6 +89,55 @@ void qemu_mutex_init(QemuMutex *mutex)
     qemu_mutex_post_init(mutex);
 }
 
+/* Opt-in host locking policy. The caller selects a queue at creation;
+ * lock ownership, serialization and guest deadlines remain unchanged. */
+#ifdef __linux__
+void qemu_mutex_init_pi_diagnostic(QemuMutex *mutex)
+{
+    pthread_mutexattr_t attr;
+    int err;
+
+    err = pthread_mutexattr_init(&attr);
+    if (err) { error_exit(err, __func__); }
+    err = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+    if (err) { error_exit(err, __func__); }
+    err = pthread_mutex_init(&mutex->lock, &attr);
+    if (err) { error_exit(err, __func__); }
+    err = pthread_mutexattr_destroy(&attr);
+    if (err) { error_exit(err, __func__); }
+    qemu_mutex_post_init(mutex);
+}
+#endif
+
+/* Isolated Linux/glibc experiment: unchanged default, BQL only. */
+#ifdef __linux__
+void qemu_mutex_init_bql_diagnostic(QemuMutex *mutex)
+{
+    pthread_mutexattr_t attr;
+    int err;
+    if (!getenv("TC4X_BQL_ADAPTIVE") &&
+        !getenv("TC4X_BQL_PRIO_INHERIT")) {
+        qemu_mutex_init(mutex);
+        return;
+    }
+    err = pthread_mutexattr_init(&attr);
+    if (err) { error_exit(err, __func__); }
+    if (getenv("TC4X_BQL_PRIO_INHERIT")) {
+        err = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+#ifdef __GLIBC__
+    } else {
+        err = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ADAPTIVE_NP);
+#endif
+    }
+    if (err) { error_exit(err, __func__); }
+    err = pthread_mutex_init(&mutex->lock, &attr);
+    if (err) { error_exit(err, __func__); }
+    err = pthread_mutexattr_destroy(&attr);
+    if (err) { error_exit(err, __func__); }
+    qemu_mutex_post_init(mutex);
+}
+#endif
+
 void qemu_mutex_destroy(QemuMutex *mutex)
 {
     int err;

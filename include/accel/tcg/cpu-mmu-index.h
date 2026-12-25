@@ -17,6 +17,7 @@
 #include "accel/tcg/cpu-ops.h"
 #include "tcg/debug-assert.h"
 #ifdef COMPILING_PER_TARGET
+# include "cpu-param.h"
 # ifdef CONFIG_USER_ONLY
 #  include "cpu.h"
 # endif
@@ -32,6 +33,9 @@
  */
 static inline int cpu_mmu_index(CPUState *cs, bool ifetch)
 {
+#ifdef TARGET_CONSTANT_MMU_INDEX
+    return TARGET_CONSTANT_MMU_INDEX;
+#else
 #ifdef COMPILING_PER_TARGET
 # ifdef CONFIG_USER_ONLY
     return MMU_USER_IDX;
@@ -41,6 +45,7 @@ static inline int cpu_mmu_index(CPUState *cs, bool ifetch)
     int ret = cs->cc->tcg_ops->mmu_index(cs, ifetch);
     tcg_debug_assert(ret >= 0 && ret < NB_MMU_MODES);
     return ret;
+#endif
 }
 
 #endif /* ACCEL_TCG_CPU_MMU_INDEX_H */

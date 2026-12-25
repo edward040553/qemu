@@ -18,6 +18,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/trace-clock.h"
+#include "qemu/host-utils.h"
+#include "qemu/timer.h"
 
 #include "trace.h"
 #include "disas/disas.h"
@@ -39,6 +42,19 @@
 #include "tcg/insn-start-words.h"
 
 TBContext tb_ctx;
+
+static unsigned tb_max_insns_limit;
+
+static void __attribute__((constructor)) tb_max_insns_init(void)
+{
+    const char *setting = getenv("TC4X_TB_MAX_INSNS");
+
+    if (setting) {
+        tb_max_insns_limit =
+            MIN(TCG_MAX_INSNS,
+                MAX(1, g_ascii_strtoull(setting, NULL, 0)));
+    }
+}
 
 /*
  * Encode VAL as a signed leb128 sequence at P.
@@ -257,6 +273,141 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     return tcg_gen_code(tcg_ctx, tb, pc);
 }
 
+/* Default-off, bounded diagnostic. No generated instructions or guest state
+ * changes. Per-vCPU rows, dumped only after QEMU has stopped its threads. */
+static bool late_tb_enabled;
+static int64_t late_tb_after = 40000000000LL;
+#define LATE_TB_CORES 6
+#define LATE_TB_SECONDS 30
+#define LATE_TB_ROWS 4096
+typedef struct LateTbTicket {
+    int slot;
+    int64_t virt, host, thread;
+} LateTbTicket;
+static struct {
+    uint64_t begun, done, io, ns, wall, insns, bytes;
+} late_tb_stats[LATE_TB_CORES][LATE_TB_SECONDS];
+static struct {
+    uint64_t pc, phys;
+    int64_t virt, ns, wall;
+    uint32_t flags, cflags, insns, bytes, kind;
+} late_tb_rows[LATE_TB_CORES][LATE_TB_ROWS];
+static unsigned late_tb_count[LATE_TB_CORES];
+
+
+static int late_tb_slot(CPUState *cpu, int64_t *virt)
+{
+    if (!late_tb_enabled || icount_enabled() || cpu->cpu_index < 0 ||
+        cpu->cpu_index >= LATE_TB_CORES) {
+        return -1;
+    }
+    *virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (*virt < late_tb_after || *virt >= late_tb_after + 30000000000LL) {
+        return -1;
+    }
+    return (*virt - late_tb_after) / 1000000000;
+}
+
+static void late_tb_dump(void)
+{
+    for (unsigned c = 0; c < LATE_TB_CORES; c++) {
+        for (unsigned i = 0; i < LATE_TB_SECONDS; i++) {
+            fprintf(stderr, "LATETBS cpu=%u sec=%u begun=%"PRIu64
+                    " done=%"PRIu64" io=%"PRIu64" ns=%"PRIu64
+                    " wall=%"PRIu64" insns=%"PRIu64" bytes=%"PRIu64"\n",
+                    c, i + (unsigned)(late_tb_after / 1000000000), late_tb_stats[c][i].begun,
+                    late_tb_stats[c][i].done, late_tb_stats[c][i].io,
+                    late_tb_stats[c][i].ns, late_tb_stats[c][i].wall,
+                    late_tb_stats[c][i].insns, late_tb_stats[c][i].bytes);
+        }
+        for (unsigned i = 0; i < late_tb_count[c]; i++) {
+            fprintf(stderr, "LATETBR cpu=%u i=%u pc=%08"PRIx64
+                    " phys=%"PRIx64" virt=%"PRId64" ns=%"PRId64
+                    " wall=%"PRId64" flags=%u cflags=%u insns=%u bytes=%u kind=%u\n",
+                    c, i, late_tb_rows[c][i].pc, late_tb_rows[c][i].phys,
+                    late_tb_rows[c][i].virt, late_tb_rows[c][i].ns,
+                    late_tb_rows[c][i].wall, late_tb_rows[c][i].flags,
+                    late_tb_rows[c][i].cflags, late_tb_rows[c][i].insns,
+                    late_tb_rows[c][i].bytes, late_tb_rows[c][i].kind);
+        }
+    }
+}
+
+static void __attribute__((constructor)) late_tb_init(void)
+{
+    late_tb_enabled = getenv("TC4X_LATE_TB_TRACE") != NULL;
+    const char *after = getenv("TC4X_LATE_TB_AFTER_NS");
+    if (after) {
+        late_tb_after = g_ascii_strtoll(after, NULL, 0);
+        assert(late_tb_after >= 0 && late_tb_after <= 600000000000LL);
+    }
+    if (late_tb_enabled) {
+        atexit(late_tb_dump);
+    }
+}
+
+static LateTbTicket late_tb_begin(CPUState *cpu)
+{
+    LateTbTicket t = { .slot = -1 };
+    t.slot = late_tb_slot(cpu, &t.virt);
+    if (t.slot >= 0) {
+        late_tb_stats[cpu->cpu_index][t.slot].begun++;
+        t.host = trace_monotonic_ns();
+        t.thread = trace_thread_cpu_ns();
+    }
+    return t;
+}
+
+static void late_tb_end(CPUState *cpu, TCGTBCPUState s,
+                        TranslationBlock *tb, LateTbTicket t, unsigned kind)
+{
+    if (t.slot >= 0) {
+        unsigned c = cpu->cpu_index, n = late_tb_count[c];
+        int64_t ns = trace_thread_cpu_ns() - t.thread;
+        int64_t wall = trace_monotonic_ns() - t.host;
+        late_tb_stats[c][t.slot].done++;
+        late_tb_stats[c][t.slot].ns += ns;
+        late_tb_stats[c][t.slot].wall += wall;
+        late_tb_stats[c][t.slot].insns += tb->icount;
+        late_tb_stats[c][t.slot].bytes += tb->tc.size;
+        if (n < LATE_TB_ROWS) {
+            late_tb_count[c]++;
+            late_tb_rows[c][n].pc = s.pc;
+            late_tb_rows[c][n].phys = tb_page_addr0(tb);
+            late_tb_rows[c][n].virt = t.virt;
+            late_tb_rows[c][n].ns = ns;
+            late_tb_rows[c][n].wall = wall;
+            late_tb_rows[c][n].flags = s.flags;
+            late_tb_rows[c][n].cflags = s.cflags;
+            late_tb_rows[c][n].insns = tb->icount;
+            late_tb_rows[c][n].bytes = tb->tc.size;
+            late_tb_rows[c][n].kind = kind;
+        }
+    }
+}
+
+#ifndef CONFIG_USER_ONLY
+static void late_tb_io(CPUState *cpu, TranslationBlock *tb)
+{
+    int64_t virt;
+    int slot = late_tb_slot(cpu, &virt);
+    if (slot >= 0) {
+        unsigned c = cpu->cpu_index, n = late_tb_count[c];
+        late_tb_stats[c][slot].io++;
+        if (n < LATE_TB_ROWS) {
+            late_tb_count[c]++;
+            late_tb_rows[c][n].pc = cpu->cc->get_pc(cpu);
+            /* kind=3: phys field deliberately records discarded TB start PC. */
+            late_tb_rows[c][n].phys = tb->pc;
+            late_tb_rows[c][n].virt = virt;
+            late_tb_rows[c][n].flags = tb->flags;
+            late_tb_rows[c][n].cflags = tb->cflags;
+            late_tb_rows[c][n].kind = 3;
+        }
+    }
+}
+#endif
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 {
@@ -267,6 +418,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
+    LateTbTicket late_ticket = late_tb_begin(cpu);
 
     assert_memory_lock();
     qemu_thread_jit_write();
@@ -281,6 +433,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     max_insns = s.cflags & CF_COUNT_MASK;
     if (max_insns == 0) {
         max_insns = TCG_MAX_INSNS;
+    }
+    if (tb_max_insns_limit) {
+        max_insns = MIN(max_insns, tb_max_insns_limit);
     }
     QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
 
@@ -518,6 +673,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
      */
     if (tb_page_addr0(tb) == -1) {
         assert_no_pages_locked();
+        late_tb_end(cpu, s, tb, late_ticket, 1);
         return tb;
     }
 
@@ -534,9 +690,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 
         orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
         qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
+        late_tb_end(cpu, s, tb, late_ticket, 2);
         tcg_tb_remove(tb);
         return existing_tb;
     }
+    late_tb_end(cpu, s, tb, late_ticket, 0);
     return tb;
 }
 
@@ -584,6 +742,17 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
                   (void *)retaddr);
     }
     cpu_restore_state_from_tb(cpu, tb, retaddr);
+    late_tb_io(cpu, tb);
+    /* Remember the I/O boundary before discarding this longer TB. The
+     * current instruction still follows the normal one-instruction replay
+     * below, including precise state restore and IRQ/plugin rules. */
+    if (cpu->cc->tcg_ops->io_recompile_hint &&
+        cpu->cc->tcg_ops->io_recompile_hint(cpu)) {
+        qemu_thread_jit_write();
+        tb_phys_invalidate(tb, -1);
+        qemu_thread_jit_execute();
+    }
+
 
     /*
      * Some guests must re-execute the branch when re-executing a delay
@@ -634,5 +803,92 @@ void tcg_flush_jmp_cache(CPUState *cpu)
 
     for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
         qatomic_set(&jc->array[i].tb, NULL);
+        qatomic_set(&jc->victim[i].tb, NULL);
+    }
+}
+
+
+/* Isolated experiment: do not change remote invalidation or cache lookup.
+ * In particular CF_PCREL invalidation can flush another running vCPU. */
+static bool jump_sparse, jump_flush_observe;
+typedef struct JumpFlushSample {
+    uint64_t virt, wall, thread, slots;
+    bool sparse;
+} JumpFlushSample;
+static struct {
+    uint64_t calls, slots, wall, thread;
+    unsigned samples;
+    JumpFlushSample sample[64];
+} jump_flush_stats[8];
+
+static void jump_flush_dump(void)
+{
+    for (unsigned c = 0; c < ARRAY_SIZE(jump_flush_stats); c++) {
+        if (!jump_flush_stats[c].calls) { continue; }
+        fprintf(stderr, "TLBJUMP cpu=%u calls=%" PRIu64 " slots=%" PRIu64
+                " wall_ns=%" PRIu64 " thread_ns=%" PRIu64 " sparse=%d\n",
+                c, jump_flush_stats[c].calls, jump_flush_stats[c].slots,
+                jump_flush_stats[c].wall, jump_flush_stats[c].thread,
+                jump_sparse);
+        for (unsigned i = 0; i < jump_flush_stats[c].samples; i++) {
+            JumpFlushSample *p = &jump_flush_stats[c].sample[i];
+            fprintf(stderr, "TLBJUMPONE cpu=%u virt=%" PRIu64
+                    " wall_ns=%" PRIu64 " thread_ns=%" PRIu64
+                    " slots=%" PRIu64 " sparse=%d\n",
+                    c, p->virt, p->wall, p->thread, p->slots, p->sparse);
+        }
+    }
+}
+
+static void __attribute__((constructor)) jump_flush_init(void)
+{
+    jump_sparse = getenv("TC4X_TB_SPARSE_FLUSH") != NULL;
+    jump_flush_observe = getenv("TC4X_TB_FLUSH_TRACE") != NULL;
+    if (jump_flush_observe) { atexit(jump_flush_dump); }
+}
+
+void tcg_flush_jmp_cache_tlb(CPUState *cpu)
+{
+    CPUJumpCache *jc = cpu->tb_jmp_cache;
+    bool sparse = jump_sparse && qemu_cpu_is_self(cpu);
+    bool observe = jump_flush_observe && cpu->cpu_index < 8;
+    uint64_t wall = 0, thread = 0, slots = TB_JMP_CACHE_SIZE;
+
+    if (!jc) { return; }
+    if (observe) {
+        wall = g_get_monotonic_time() * 1000;
+        thread = trace_thread_cpu_ns();
+    }
+    if (!sparse) {
+        /* No bitmap access: this remains safe for a non-owner caller. */
+        tcg_flush_jmp_cache(cpu);
+    } else {
+        slots = 0;
+        for (unsigned w = 0; w < ARRAY_SIZE(jc->occupied); w++) {
+            uint64_t used = jc->occupied[w];
+            jc->occupied[w] = 0;
+            while (used) {
+                unsigned h = w * 64 + ctz64(used);
+                used &= used - 1;
+                qatomic_set(&jc->array[h].tb, NULL);
+                qatomic_set(&jc->victim[h].tb, NULL);
+                slots++;
+            }
+        }
+    }
+    if (observe) {
+        unsigned c = cpu->cpu_index;
+        uint64_t dt = trace_thread_cpu_ns() - thread;
+        uint64_t dw = g_get_monotonic_time() * 1000 - wall;
+        jump_flush_stats[c].calls++;
+        jump_flush_stats[c].slots += slots;
+        jump_flush_stats[c].wall += dw;
+        jump_flush_stats[c].thread += dt;
+        if (jump_flush_stats[c].samples < 64) {
+            JumpFlushSample *p = &jump_flush_stats[c].sample[
+                jump_flush_stats[c].samples++];
+            *p = (JumpFlushSample) { .virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                .wall = dw, .thread = dt, .slots = slots, .sparse = sparse };
+        }
     }
 }

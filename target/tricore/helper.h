@@ -232,6 +232,7 @@ DEF_HELPER_2(compat_write, void, env, i32)
 DEF_HELPER_3(integrity_write, void, env, i32, i32)
 
 DEF_HELPER_1(idle_halt, noreturn, env)
+DEF_HELPER_1(tricore_lookup_tb_ptr, cptr, env)
 DEF_HELPER_2(diagnostic_slice_check, void, env, i32)
 
 DEF_HELPER_2(diagnostic_pointer, void, env, i32)
@@ -240,13 +241,15 @@ DEF_HELPER_4(store_forensics, void, env, i32, i32, i32)
 
 DEF_HELPER_2(diagnostic_spi_return, void, env, i32)
 
+DEF_HELPER_2(diagnostic_timer_assist, void, env, i32)
+DEF_HELPER_2(diagnostic_device_assist, void, env, i32)
+DEF_HELPER_2(diagnostic_combined_assist, void, env, i32)
 
 /* These observers read cached architectural globals from env. */
 DEF_HELPER_FLAGS_2(diagnostic_task_window, TCG_CALL_NO_WG, void, env, i32)
 DEF_HELPER_FLAGS_7(tc4x_timeline_pc, TCG_CALL_NO_RWG, void, env, i32, i32,
                    i32, i32, i32, i32)
 DEF_HELPER_FLAGS_2(tc4x_timeline_ret, TCG_CALL_NO_WG, void, env, i32)
-DEF_HELPER_FLAGS_5(tc4x_mmio_begin, TCG_CALL_NO_RWG, void, env, i32, i32, i32, i32)
-DEF_HELPER_FLAGS_2(tc4x_mmio_end, TCG_CALL_NO_RWG, void, env, i64)
+DEF_HELPER_FLAGS_2(tc4x_timeline_mmio_insn, TCG_CALL_NO_RWG, void, env, i32)
 
 DEF_HELPER_5(memtrace, void, env, i32, i32, i32, i32)

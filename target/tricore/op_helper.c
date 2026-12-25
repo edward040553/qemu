@@ -20,6 +20,8 @@
 #include "system/tc4x_timeline.h"
 #include "exec/icount.h"
 #include "cpu.h"
+#include CONFIG_DEVICES
+#include "system/tc4x_task_mmio_diag.h"
 #include "fields.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
@@ -29,6 +31,7 @@
 #include "exec/target_page.h"
 #include "qemu/log.h"
 #include "qemu/host-utils.h"
+#include "hw/tricore/tc4x_peripheral_time.h"
 #include "exec/cpu-interrupt.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/internal-common.h"
@@ -55,6 +58,39 @@ static TimelineExceptionFrame
 static unsigned timeline_exception_depth[8];
 static uint64_t timeline_exception_token;
 
+static unsigned device_assist_steps;
+static bool device_assist_report;
+static uint64_t device_assist_attempts[8], device_assist_due[8];
+static uint64_t device_assist_busy[8], device_assist_ran[8];
+
+static void device_assist_dump(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(device_assist_attempts); i++) {
+        fprintf(stderr, "DEVICEASSIST cpu=%u attempts=%" PRIu64
+                " due=%" PRIu64 " busy=%" PRIu64 " ran=%" PRIu64 "\n",
+                i, device_assist_attempts[i], device_assist_due[i],
+                device_assist_busy[i], device_assist_ran[i]);
+    }
+}
+
+static void __attribute__((constructor)) device_assist_init(void)
+{
+    const char *setting = getenv("TC4X_DEVICE_ASSIST");
+
+    if (setting) {
+        device_assist_steps =
+            MIN(64, MAX(1, g_ascii_strtoull(setting, NULL, 0)));
+    }
+    device_assist_report = getenv("TC4X_DEVICE_ASSIST_STATS") != NULL;
+    if (device_assist_report) {
+        atexit(device_assist_dump);
+    }
+}
+
+
+/* Isolated scheduling experiment, disabled unless requested at translation.
+ * Active CPUs assist due virtual timers under the BQL, outside MMIO callbacks.
+ * No deadline or virtual clock is changed. Not a release implementation. */
 /* Isolated host scheduling experiment. Only the current QEMU CPU thread
  * changes policy; guest interrupt priorities and clocks remain untouched.
  * A per-interrupt CPU-time budget bounds elevated execution. */
@@ -299,6 +335,209 @@ void tricore_diagnostic_irq_rt_boundary(CPUTriCoreState *env, bool entry) { }
 static void irq_rt_update(CPUTriCoreState *env) { }
 #endif
 
+
+/* Each slot has only its owning vCPU writer; dumped after CPU shutdown. */
+static struct { uint64_t attempted, busy, ran, stale; } assist_try_stats[8];
+static bool assist_try_enabled, assist_try_report;
+static bool assist_defer_irq;
+static unsigned assist_batch;
+static int64_t assist_budget_ns;
+static int64_t assist_boot_interval;
+static unsigned assist_boot_steps;
+static int64_t assist_boot_window_ns;
+static uint64_t assist_deferred[8];
+
+static void assist_try_dump(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(assist_try_stats); i++) {
+        fprintf(stderr, "TIMERTRY core=%u attempts=%" PRIu64
+                " busy=%" PRIu64 " ran=%" PRIu64 " stale=%" PRIu64 "\n",
+                i, assist_try_stats[i].attempted, assist_try_stats[i].busy,
+                assist_try_stats[i].ran, assist_try_stats[i].stale);
+        fprintf(stderr, "TIMERDEFER core=%u skipped=%" PRIu64 "\n",
+                i, assist_deferred[i]);
+    }
+    fprintf(stderr, "TIMERBATCH callbacks=%u\n", assist_batch);
+    fprintf(stderr, "TIMERBUDGET ns=%" PRId64 "\n", assist_budget_ns);
+}
+
+void HELPER(diagnostic_timer_assist)(CPUTriCoreState *env, uint32_t pc)
+{
+    /* One owning vCPU writes each slot. Keep independent hot deadlines
+     * off the same host cache line (64 bytes on the Pi4 and x86 test host).
+     * This changes only storage layout, not check cadence or guest time. */
+    static struct {
+        int64_t ns;
+        uint8_t padding[64 - sizeof(int64_t)];
+    } next_check[8] QEMU_ALIGNED(64);
+    static __thread int64_t interval;
+    static __thread unsigned steps;
+    static __thread bool thread_mode_only;
+    int64_t now;
+    bool held;
+    unsigned index = env_cpu(env)->cpu_index;
+
+    static gsize initialized;
+    if (g_once_init_enter(&initialized)) {
+        assist_try_enabled = getenv("TC4X_TIMER_TRYLOCK") != NULL &&
+                             !icount_enabled();
+        assist_try_report = getenv("TC4X_TIMER_TRYLOCK_STATS") != NULL;
+        assist_defer_irq = getenv("TC4X_TIMER_DEFER_IRQ") != NULL &&
+                           !icount_enabled();
+        const char *batch = getenv("TC4X_TIMER_BATCH");
+        /* 0 keeps the existing unbounded behavior.  The bounded experiment
+         * is opt-in: both 8 and 64 callbacks reduced DDS throughput in the
+         * 2026-10-19 A/B runs, so it is not a safe default. */
+        assist_batch = 0;
+        if (batch) {
+            int requested = atoi(batch);
+            if (requested > 0) {
+                assist_batch = MIN(1024, requested);
+            }
+        }
+        const char *budget = getenv("TC4X_TIMER_BUDGET_US");
+        assist_budget_ns = 0;
+        if (budget) {
+            int64_t requested = g_ascii_strtoll(budget, NULL, 10);
+            if (requested > 0) {
+                assist_budget_ns = MIN(10000000LL, requested * 1000LL);
+            }
+        }
+        if (assist_try_report) {
+            atexit(assist_try_dump);
+        }
+        const char *boot_interval = getenv("TC4X_TIMER_ASSIST_BOOT");
+        const char *boot_steps = getenv("TC4X_TIMER_ASSIST_BOOT_STEPS");
+        const char *boot_window = getenv("TC4X_TIMER_ASSIST_BOOT_WINDOW_MS");
+        assist_boot_interval = boot_interval ?
+            MAX(1, g_ascii_strtoll(boot_interval, NULL, 10)) : 0;
+        assist_boot_steps = boot_steps ?
+            MIN(64, MAX(1, g_ascii_strtoull(boot_steps, NULL, 10))) : 0;
+        assist_boot_window_ns = boot_window ?
+            MAX(0, g_ascii_strtoll(boot_window, NULL, 10)) * 1000000LL : 0;
+        g_once_init_leave(&initialized, 1);
+    }
+    irq_rt_update(env);
+    if (index >= ARRAY_SIZE(next_check)) { return; }
+    if (!interval) {
+        const char *setting = getenv("TC4X_TIMER_ASSIST");
+        interval = setting ? MAX(1, g_ascii_strtoll(setting, NULL, 10)) : 10000;
+        setting = getenv("TC4X_TIMER_STEPS");
+        steps = setting ? MIN(64, MAX(1, atoi(setting))) : 8;
+        thread_mode_only = getenv("TC4X_ASSIST_THREAD_MODE") != NULL;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool boot_assist = assist_boot_interval && assist_boot_steps &&
+                       now < assist_boot_window_ns;
+    unsigned current_interval = boot_assist ? assist_boot_interval : interval;
+    env->diagnostic_timer_budget = boot_assist ? assist_boot_steps : steps;
+    /* Optional timer assistance is not part of executing a guest IRQ.
+     * Leave dispatch to the main loop/other vCPUs during a known ISR.
+     * No clock or mandatory device access is delayed here.  The marker
+     * comes from real IRQ entry, never from CCPN in ordinary tasks.
+     * Nested return/trap clears it conservatively, enabling assistance
+     * early; this is solely a host-work placement hint. */
+    if (assist_defer_irq && env->diagnostic_irq_rt_active) {
+        if (assist_try_report) { assist_deferred[index]++; }
+        return;
+    }
+    /* The optional vCPU assist is only a scheduling aid. Do not execute
+     * unrelated peripheral callbacks inside an interrupt handler. The normal
+     * main-loop timers and device MMIO synchronization remain active; there
+     * is no deadline, interrupt priority, or virtual clock adjustment. */
+    if (thread_mode_only && icr_get_ccpn(env)) {
+        return;
+    }
+
+    if (now < next_check[index].ns) { return; }
+    next_check[index].ns = now + current_interval;
+    /* Read the timer list under its own lock first. Do not serialize all
+     * running CPUs on the BQL when no callback is due. A newly armed timer
+     * keeps the original bounded next-check and normal main-loop delivery. */
+    if (!qemu_clock_expired(QEMU_CLOCK_VIRTUAL)) {
+        return;
+    }
+    held = bql_locked();
+    if (!held) {
+        if (assist_try_enabled) {
+            if (assist_try_report) { assist_try_stats[index].attempted++; }
+            if (!bql_trylock()) {
+                if (assist_try_report) { assist_try_stats[index].busy++; }
+                return;
+            }
+            /* Another dispatcher may have consumed the event meanwhile.
+             * The next guest boundary and the main loop remain eligible. */
+            if (!qemu_clock_expired(QEMU_CLOCK_VIRTUAL)) {
+                if (assist_try_report) { assist_try_stats[index].stale++; }
+                bql_unlock();
+                return;
+            }
+            if (assist_try_report) { assist_try_stats[index].ran++; }
+        } else {
+            bql_lock();
+        }
+    }
+    env->PC = pc;
+    bool ran = qemu_clock_run_timers_bounded(QEMU_CLOCK_VIRTUAL, assist_batch,
+                                             assist_budget_ns);
+    if (ran && (assist_batch || assist_budget_ns) &&
+        qemu_clock_expired(QEMU_CLOCK_VIRTUAL)) {
+        /* The bounded batch deliberately left due callbacks for the main
+         * loop.  Wake it now instead of waiting for the next poll deadline;
+         * otherwise the assist turns into timer starvation. */
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    }
+    if (!held) { bql_unlock(); }
+}
+
+void HELPER(diagnostic_device_assist)(CPUTriCoreState *env, uint32_t pc)
+{
+#ifdef CONFIG_TC4DX_SOC
+    bool held;
+    unsigned index = env_cpu(env)->cpu_index;
+
+    if (!device_assist_steps || icount_enabled() || index >= 8) {
+        return;
+    }
+    env->diagnostic_device_budget = device_assist_steps;
+    device_assist_attempts[index]++;
+    if (!tc4x_peripheral_sync_pending(index)) {
+        return;
+    }
+    device_assist_due[index]++;
+    held = bql_locked();
+    if (!held && !bql_trylock()) {
+        device_assist_busy[index]++;
+        return;
+    }
+    env->PC = pc;
+    tc4x_peripheral_sync_due();
+    device_assist_ran[index]++;
+    if (!held) {
+        bql_unlock();
+    }
+#endif
+}
+
+void HELPER(diagnostic_combined_assist)(CPUTriCoreState *env, uint32_t pc)
+{
+    /*
+     * Preserve the original TB-start order. The translator uses this helper
+     * only when both budgets have the same reload cadence.
+     */
+    HELPER(diagnostic_device_assist)(env, pc);
+    HELPER(diagnostic_timer_assist)(env, pc);
+}
+
+const void *HELPER(tricore_lookup_tb_ptr)(CPUTriCoreState *env)
+{
+    CPUState *cpu = env_cpu(env);
+    TCGTBCPUState state = { 0 };
+
+    cpu_get_tb_cpu_state(env, &state.pc, &state.cs_base, &state.flags);
+    state.cflags = curr_cflags(cpu);
+    return tcg_lookup_tb_ptr_from_state(cpu, state);
+}
 
 /* TC4Dx UM 4.3.1.10: a quadword may require 1..3 SRI transactions;
  * multi-transaction data accesses are not single-copy atomic as a whole.
@@ -2892,7 +3131,7 @@ static void *context_ram(CPUTriCoreState *env, uint32_t ea,
      * special TLB state retains the original slow word-access sequence,
      * including code invalidation on the first store to a clean page.
      */
-    flags = probe_access_flags(
+    flags = probe_access_flags_nodirty(
         env, ea, 64, access_type, cpu_mmu_index(env_cpu(env), false), true,
         &host, retaddr);
     if (flags || !host) {
@@ -3797,6 +4036,112 @@ static int64_t task_window_clock(clockid_t clock)
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+typedef struct TaskMmioStat {
+    uint64_t addr, count, sampled, cpu, wall;
+    uint64_t wait_cpu, wait_wall, service_cpu, service_wall, lockless;
+    bool write;
+} TaskMmioStat;
+static bool task_mmio_enabled;
+static unsigned task_mmio_period = 16;
+static TaskMmioStat task_mmio_stats[8][256];
+static struct {
+    bool open, marked;
+    int64_t middle_cpu, middle_wall;
+    unsigned slot;
+    int64_t cpu, wall;
+    uint64_t incomplete, overflow;
+} task_mmio_state[8];
+
+static bool tricore_task_mmio_begin(CPUState *cs, uint64_t addr, bool write)
+{
+    unsigned c = cs->cpu_index;
+    unsigned slot = ((addr >> 2) ^ (addr >> 12) ^ write) & 255;
+    if (!task_mmio_enabled || c >= 8 || !task_windows[c].active ||
+        task_windows[c].exceptions.depth) {
+        return false;
+    }
+    task_mmio_state[c].incomplete += task_mmio_state[c].open;
+    task_mmio_state[c].open = false;
+    for (unsigned i = 0; i < 256; i++, slot = (slot + 1) & 255) {
+        TaskMmioStat *s = &task_mmio_stats[c][slot];
+        if (!s->count || (s->addr == addr && s->write == write)) {
+            s->addr = addr;
+            s->write = write;
+            s->count++;
+            if ((s->count - 1) & (task_mmio_period - 1)) {
+                return false;
+            }
+            task_mmio_state[c].slot = slot;
+            task_mmio_state[c].open = true;
+            task_mmio_state[c].marked = false;
+            task_mmio_state[c].wall = task_window_clock(CLOCK_MONOTONIC);
+            task_mmio_state[c].cpu = task_window_clock(CLOCK_THREAD_CPUTIME_ID);
+            return true;
+        }
+    }
+    task_mmio_state[c].overflow++;
+    return false;
+}
+
+static void tricore_task_mmio_locked(CPUState *cs, bool lockless)
+{
+    unsigned c = cs->cpu_index;
+    assert(task_mmio_state[c].open && !task_mmio_state[c].marked);
+    task_mmio_state[c].middle_wall = task_window_clock(CLOCK_MONOTONIC);
+    task_mmio_state[c].middle_cpu = task_window_clock(CLOCK_THREAD_CPUTIME_ID);
+    task_mmio_state[c].marked = true;
+    task_mmio_stats[c][task_mmio_state[c].slot].lockless += lockless;
+}
+
+static void tricore_task_mmio_end(CPUState *cs, uint64_t addr, bool write)
+{
+    unsigned c = cs->cpu_index;
+    int64_t cpu = task_window_clock(CLOCK_THREAD_CPUTIME_ID) - task_mmio_state[c].cpu;
+    int64_t wall = task_window_clock(CLOCK_MONOTONIC) - task_mmio_state[c].wall;
+    TaskMmioStat *s = &task_mmio_stats[c][task_mmio_state[c].slot];
+    task_mmio_state[c].open = false;
+    s->sampled++;
+    s->cpu += cpu;
+    s->wall += wall;
+    assert(task_mmio_state[c].marked);
+    int64_t wait_cpu = task_mmio_state[c].middle_cpu - task_mmio_state[c].cpu;
+    int64_t wait_wall = task_mmio_state[c].middle_wall - task_mmio_state[c].wall;
+    assert(wait_cpu >= 0 && wait_cpu <= cpu && wait_wall >= 0 && wait_wall <= wall);
+    s->wait_cpu += wait_cpu;
+    s->wait_wall += wait_wall;
+    s->service_cpu += cpu - wait_cpu;
+    s->service_wall += wall - wait_wall;
+}
+
+static void task_mmio_dump(void)
+{
+    if (!task_mmio_enabled) {
+        return;
+    }
+    for (unsigned c = 0; c < 8; c++) {
+        if (!task_windows[c].count && !task_windows[c].active) {
+            continue;
+        }
+        fprintf(stderr, "TASKMMIO_SUM cpu=%u incomplete=%"PRIu64
+                " overflow=%"PRIu64" open=%u period=%u\n", c,
+                task_mmio_state[c].incomplete, task_mmio_state[c].overflow,
+                task_mmio_state[c].open, task_mmio_period);
+        for (unsigned n = 0; n < 256; n++) {
+            TaskMmioStat *s = &task_mmio_stats[c][n];
+            if (s->count) {
+                fprintf(stderr, "TASKMMIO cpu=%u addr=%"PRIx64" write=%u"
+                        " count=%"PRIu64" cpu_ns=%"PRIu64" wall=%"PRIu64
+                        " sampled=%"PRIu64" wait_cpu=%"PRIu64" wait_wall=%"PRIu64
+                        " service_cpu=%"PRIu64" service_wall=%"PRIu64
+                        " lockless=%"PRIu64"\n",
+                        c, s->addr, s->write, s->count, s->cpu, s->wall, s->sampled,
+                        s->wait_cpu, s->wait_wall, s->service_cpu, s->service_wall,
+                        s->lockless);
+            }
+        }
+    }
+}
+
 void tricore_task_exception_enter(CPUTriCoreState *env, uint32_t frame,
                                   unsigned exception, unsigned source)
 {
@@ -3892,6 +4237,7 @@ void tricore_task_exception_return(CPUTriCoreState *env, uint32_t frame)
 
 static void task_window_dump(void)
 {
+    task_mmio_dump();
     for (unsigned cpu = 0; cpu < 8; cpu++) {
         TaskWindowState *w = &task_windows[cpu];
         if (!w->count && !w->active) {
@@ -3927,6 +4273,7 @@ static void __attribute__((constructor)) task_window_runtime_init(void)
 
     ret_context_rw = !(ret_rw && !strcmp(ret_rw, "0"));
     task_irq_enabled = getenv("TC4X_TASK_IRQ_ACCOUNT") != NULL;
+    task_mmio_enabled = task_irq_enabled && getenv("TC4X_TASK_MMIO") != NULL;
     task_caller_trace = getenv("TC4X_TASK_CALLER_TRACE") != NULL;
     if (call_targets) {
         g_auto(GStrv) parts = g_strsplit(call_targets, ",", -1);
@@ -3937,6 +4284,17 @@ static void __attribute__((constructor)) task_window_runtime_init(void)
                     g_ascii_strtoull(parts[i], NULL, 0) & ~1u;
             }
         }
+    }
+    if (task_mmio_enabled) {
+        const char *period = getenv("TC4X_TASK_MMIO_PERIOD");
+        if (period) {
+            task_mmio_period = g_ascii_strtoull(period, NULL, 0);
+            assert(task_mmio_period >= 1 && task_mmio_period <= 1024 &&
+                   !(task_mmio_period & (task_mmio_period - 1)));
+        }
+        tc4x_task_mmio_begin_cb = tricore_task_mmio_begin;
+        tc4x_task_mmio_locked_cb = tricore_task_mmio_locked;
+        tc4x_task_mmio_end_cb = tricore_task_mmio_end;
     }
     if (getenv("TC4X_TASK_START_PC") && getenv("TC4X_TASK_END_PC")) {
         atexit(task_window_dump);
@@ -4014,12 +4372,17 @@ void HELPER(tc4x_timeline_ret)(CPUTriCoreState *env, uint32_t pc)
         watch[0], watch[1], watch[2]);
 }
 
+void HELPER(tc4x_timeline_mmio_insn)(CPUTriCoreState *env, uint32_t pc)
+{
+    tc4x_timeline_mmio_set_pc(env_cpu(env), pc);
+}
 #else
 void HELPER(diagnostic_task_window)(CPUTriCoreState *env, uint32_t start) { }
 void HELPER(tc4x_timeline_pc)(CPUTriCoreState *env, uint32_t event,
                               uint32_t pc, uint32_t a0, uint32_t a1,
                               uint32_t a2, uint32_t a3) { }
 void HELPER(tc4x_timeline_ret)(CPUTriCoreState *env, uint32_t pc) { }
+void HELPER(tc4x_timeline_mmio_insn)(CPUTriCoreState *env, uint32_t pc) { }
 void tricore_task_exception_enter(CPUTriCoreState *env, uint32_t frame,
                                   unsigned exception, unsigned source) { }
 void tricore_task_exception_return(CPUTriCoreState *env, uint32_t frame) { }

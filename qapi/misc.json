@@ -591,3 +591,21 @@
 { 'event': 'VFU_CLIENT_HANGUP',
   'data': { 'vfu-id': 'str', 'vfu-qom-path': 'str',
             'dev-id': 'str', 'dev-qom-path': 'str' } }
+
+##
+# @x-tcg-switch-to-realtime:
+#
+# Switch a paused fixed-icount VM to host-paced virtual time without
+# advancing its virtual clock or changing device timer deadlines.
+# Requires TC4X_QMP_CLOCK_HANDOFF=1 and a preceding stop command.
+# This does not switch the vCPU threading model.  Record/replay and
+# aligned or adaptive icount are not supported.
+#
+# Features:
+#
+# @unstable: Experimental diagnostic interface.
+#
+# Since: 11.2
+##
+{ 'command': 'x-tcg-switch-to-realtime',
+  'if': 'CONFIG_TCG', 'features': [ 'unstable' ] }

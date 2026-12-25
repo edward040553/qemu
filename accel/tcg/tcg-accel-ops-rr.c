@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cpu-ops.h"
 #include "qemu/lockable.h"
 #include "system/tcg.h"
 #include "system/replay.h"
@@ -37,6 +38,83 @@
 #include "tcg-accel-ops.h"
 #include "tcg-accel-ops-rr.h"
 #include "tcg-accel-ops-icount.h"
+#include "qemu/accel.h"
+#include "qemu/seqlock.h"
+#include "accel/accel-ops.h"
+#include "accel/accel-cpu-ops.h"
+#include "system/cpu-timers.h"
+#include "system/cpu-timers-internal.h"
+#include "exec/tb-flush.h"
+#include "exec/translation-block.h"
+#include "internal-common.h"
+#include "qapi/error.h"
+#include "qapi/qapi-commands-misc.h"
+#include "system/runstate.h"
+
+
+/* Caller holds BQL; no translated code may be executing. */
+static int64_t tcg_clock_handoff(void)
+{
+    int64_t guest = icount_get();
+    int64_t host = cpu_get_clock();
+    CPUState *c;
+    AccelOpsClass *ops = ACCEL_GET_CLASS(current_accel())->ops;
+
+    if (timers_state.icount_warp_timer) {
+        timer_del(timers_state.icount_warp_timer);
+    }
+    timers_state.vm_clock_warp_start = -1;
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    timers_state.cpu_clock_offset += guest - host;
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    use_icount = ICOUNT_DISABLED;
+    ops->handle_interrupt = tcg_handle_interrupt;
+    ops->get_virtual_clock = NULL;
+    ops->get_elapsed_ticks = NULL;
+    CPU_FOREACH(c) {
+        c->tcg_cflags &= ~CF_USE_ICOUNT;
+        c->cflags_next_tb = -1;
+    }
+    tb_flush__exclusive_or_serial();
+    fprintf(stderr, "DIAGNOSTIC clock handoff guest=%lld host=%lld ns; watchdogs unchanged\n",
+            (long long)guest, (long long)host);
+    return guest;
+}
+
+void qmp_x_tcg_switch_to_realtime(Error **errp)
+{
+    const char *enabled = getenv("TC4X_QMP_CLOCK_HANDOFF");
+
+    /* Explicit opt-in while this transition remains experimental. */
+    if (!enabled || strcmp(enabled, "1")) {
+        error_setg(errp, "Clock handoff is disabled");
+        return;
+    }
+    if (!runstate_check(RUN_STATE_PAUSED)) {
+        error_setg(errp, "Clock handoff requires a paused VM (QMP stop)");
+        return;
+    }
+    if (!tcg_enabled() || qemu_tcg_mttcg_enabled() ||
+        icount_enabled() != ICOUNT_PRECISE ||
+        replay_mode != REPLAY_MODE_NONE || icount_align_option) {
+        error_setg(errp, "Clock handoff requires fixed single-threaded icount without replay or align");
+        return;
+    }
+    tcg_clock_handoff();
+}
+
+static void diagnostic_clock_handoff(void)
+{
+    const char *setting = getenv("TC4X_HANDOFF_NS");
+
+    if (setting && replay_mode == REPLAY_MODE_NONE && !icount_align_option &&
+        icount_enabled() == ICOUNT_PRECISE &&
+        icount_get() >= g_ascii_strtoll(setting, NULL, 10)) {
+        tcg_clock_handoff();
+    }
+}
 
 /* Kick all RR vCPUs */
 void rr_kick_vcpu_thread(CPUState *unused)
@@ -65,7 +143,10 @@ static CPUState *rr_current_cpu;
 
 static inline int64_t rr_next_kick_time(void)
 {
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TCG_KICK_PERIOD;
+    const char *setting = getenv("TC4X_RR_NS");
+    int64_t period = setting && !icount_enabled() ?
+        g_ascii_strtoll(setting, NULL, 10) : TCG_KICK_PERIOD;
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(period, 1000);
 }
 
 /* Kick the currently round-robin scheduled vCPU to next */
@@ -170,6 +251,29 @@ static int rr_cpu_count(void)
     return cpu_count;
 }
 
+static bool rr_cpu_runnable(CPUState *cpu)
+{
+    return cpu_can_run(cpu) &&
+           (!cpu->cc->tcg_ops->rr_skip_idle || !cpu_thread_is_idle(cpu));
+}
+
+static int rr_budget_cpu_count(void)
+{
+    CPUState *cpu;
+    int count = 0;
+
+    if (!first_cpu->cc->tcg_ops->rr_skip_idle) {
+        return rr_cpu_count();
+    }
+    QEMU_LOCK_GUARD(&qemu_cpu_list_lock);
+    CPU_FOREACH(cpu) {
+        if (rr_cpu_runnable(cpu)) {
+            count++;
+        }
+    }
+    return MAX(count, 1);
+}
+
 /*
  * In the single-threaded case each vCPU is simulated in turn. If
  * there is more than a single vCPU we create a simple timer to kick
@@ -182,6 +286,8 @@ static void *rr_cpu_thread_fn(void *arg)
 {
     Notifier force_rcu;
     CPUState *cpu = arg;
+
+    const bool inline_timers = getenv("TC4X_INLINE_TIMERS") != NULL;
 
     assert(tcg_enabled());
     rcu_register_thread();
@@ -235,13 +341,14 @@ static void *rr_cpu_thread_fn(void *arg)
 
         rr_wait_io_event();
         rr_deal_with_unplugged_cpus();
+        diagnostic_clock_handoff();
 
         bql_unlock();
         replay_mutex_lock();
         bql_lock();
 
         if (icount_enabled()) {
-            int cpu_count = rr_cpu_count();
+            int cpu_count;
 
             /* Account partial waits to QEMU_CLOCK_VIRTUAL.  */
             icount_account_warp_timer();
@@ -251,6 +358,7 @@ static void *rr_cpu_thread_fn(void *arg)
              */
             icount_handle_deadline();
 
+            cpu_count = rr_budget_cpu_count();
             cpu_budget = icount_percpu_budget(cpu_count);
         }
 
@@ -276,7 +384,7 @@ static void *rr_cpu_thread_fn(void *arg)
             qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
                               (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
 
-            if (cpu_can_run(cpu)) {
+            if (rr_cpu_runnable(cpu)) {
                 int excp;
 
                 bql_unlock();
@@ -288,6 +396,12 @@ static void *rr_cpu_thread_fn(void *arg)
                     icount_process_data(cpu);
                 }
                 bql_lock();
+
+                /* Analysis: service elapsed hardware work at CPU yields.
+                 * Main-loop callbacks are serialized by BQL as in icount. */
+                if (inline_timers && !icount_enabled()) {
+                    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+                }
 
                 if (excp == EXCP_DEBUG) {
                     cpu_handle_guest_debug(cpu);

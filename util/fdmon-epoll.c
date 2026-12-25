@@ -146,7 +146,8 @@ static bool fdmon_epoll_try_enable(AioContext *ctx)
     return true;
 }
 
-bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd)
+static bool fdmon_epoll_try_upgrade_threshold(AioContext *ctx, unsigned npfd,
+                                              unsigned threshold)
 {
     bool ok;
 
@@ -154,7 +155,7 @@ bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd)
         return false;
     }
 
-    if (npfd < EPOLL_ENABLE_THRESHOLD) {
+    if (npfd < threshold) {
         return false;
     }
 
@@ -170,6 +171,17 @@ bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd)
 
     qemu_lockcnt_inc_and_unlock(&ctx->list_lock);
     return ok;
+}
+
+bool fdmon_epoll_try_upgrade(AioContext *ctx, unsigned npfd)
+{
+    return fdmon_epoll_try_upgrade_threshold(ctx, npfd, EPOLL_ENABLE_THRESHOLD);
+}
+
+bool fdmon_epoll_try_upgrade_gsource(AioContext *ctx, unsigned npfd)
+{
+    /* Experimental GLib path is opt-in at its only caller. */
+    return fdmon_epoll_try_upgrade_threshold(ctx, npfd, 8);
 }
 
 void fdmon_epoll_setup(AioContext *ctx)

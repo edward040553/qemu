@@ -23,6 +23,10 @@
 #include "accel/tcg/tb-cpu-state.h"
 #include "tcg/tcg-mo.h"
 
+void tcg_cpu_boot_pretranslate(CPUState *cpu);
+void tcg_boot_pretranslate_hint(vaddr pc);
+bool tcg_boot_pretranslate_active(void);
+
 struct TCGCPUOps {
     /**
      * mttcg_supported: multi-threaded TCG is supported
@@ -32,6 +36,13 @@ struct TCGCPUOps {
      *   - memory ordering primitives (barriers)
      */
     bool mttcg_supported;
+
+    /* Halted CPUs need no polling in the round-robin execution loop. */
+    bool rr_skip_idle;
+
+    /* Optional, stopped CPU: generate code only, before the first VM start. */
+    void (*boot_pretranslate)(CPUState *cpu);
+    bool (*pretranslate_safe)(CPUState *cpu, vaddr pc);
 
     /**
      * @precise_smc: Stores which modify code within the current TB force
@@ -191,6 +202,15 @@ struct TCGCPUOps {
     void (*leaving_halt)(CPUState *cpu);
     /** @do_interrupt: Callback for interrupt handling.  */
     void (*do_interrupt)(CPUState *cpu);
+    /**
+     * @cpu_exec_interrupt_ready: Optional interrupt admission fast path.
+     * Called on the vCPU thread without BQL, outside translated code.
+     * May inspect only vCPU-owned or atomically published state, must have
+     * no side effects, and must pass through generic control requests.
+     * A false result leaves the request pending. A true result still uses
+     * cpu_exec_interrupt under BQL, including its normal revalidation.
+     */
+    bool (*cpu_exec_interrupt_ready)(CPUState *cpu, int interrupt_request);
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */
@@ -278,6 +298,11 @@ struct TCGCPUOps {
      * target architecture requires re-execution of the branch, then
      * adjust the cpu state as required and return true.
      */
+    /* Optional non-architectural translation-boundary hint after precise
+     * state restore. Return true to invalidate the longer source TB; the
+     * ordinary one-instruction I/O replay is still required. */
+    bool (*io_recompile_hint)(CPUState *cpu);
+
     bool (*io_recompile_replay_branch)(CPUState *cpu,
                                        const TranslationBlock *tb);
     /**

@@ -302,6 +302,13 @@ typedef struct TCGTemp {
        allocated separately.  */
     uintptr_t state;
     void *state_ptr;
+
+    /*
+     * Register preferences consumed by liveness_pass_1.  Keep this inline
+     * with the temp to avoid a separately allocated array and a pointer
+     * indirection in the hottest part of translation.
+     */
+    TCGRegSet pref;
 } TCGTemp;
 
 typedef TCGTemp *TCGTempPtr;

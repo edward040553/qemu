@@ -125,6 +125,9 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr);
  * use one of the other functions for efficiency.
  */
 void tlb_flush(CPUState *cpu);
+/* Owner-thread only. Caller must guarantee unchanged address mappings and
+ * permission tables, and key every changed attribute in the TB context. */
+void tlb_flush_keep_jmp_cache(CPUState *cpu);
 
 /**
  * tlb_flush_all_cpus_synced:
@@ -234,6 +237,9 @@ static inline void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
 {
 }
 static inline void tlb_flush(CPUState *cpu)
+{
+}
+static inline void tlb_flush_keep_jmp_cache(CPUState *cpu)
 {
 }
 static inline void tlb_flush_all_cpus_synced(CPUState *src_cpu)

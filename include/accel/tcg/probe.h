@@ -72,6 +72,17 @@ int probe_access_flags(CPUArchState *env, vaddr addr, int size,
 #ifndef CONFIG_USER_ONLY
 
 /**
+ * probe_access_flags_nodirty:
+ * Like probe_access_flags, but do not handle clean pages and therefore
+ * retain TLB_NOTDIRTY in the returned flags. @phost remains valid only when
+ * the returned flags are zero.
+ */
+int probe_access_flags_nodirty(CPUArchState *env, vaddr addr, int size,
+                               MMUAccessType access_type, int mmu_idx,
+                               bool nonfault, void **phost,
+                               uintptr_t retaddr);
+
+/**
  * probe_access_full:
  * Like probe_access_flags, except also return into @pfull.
  *
