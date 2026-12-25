@@ -272,7 +272,7 @@ static uint64_t tc39xb_core_read(void *opaque, hwaddr offset, unsigned size)
     case 0xfe20: return cpu->env.BIV;
     case 0xfe24: return cpu->env.BTV;
     case 0xfe28: return cpu->env.ISP;
-    case 0xfe2c: return cpu->env.ICR;
+    case 0xfe2c: return tricore_cpu_icr_read(&cpu->env);
     case 0xfe38: return cpu->env.FCX;
     case 0xfe3c: return cpu->env.LCX;
     default:
@@ -323,7 +323,9 @@ static void tc39xb_core_write(void *opaque, hwaddr offset, uint64_t value,
     case 0xfe20: cpu->env.BIV = value; break;
     case 0xfe24: cpu->env.BTV = value; break;
     case 0xfe28: cpu->env.ISP = value; break;
-    case 0xfe2c: cpu->env.ICR = value; break;
+    case 0xfe2c:
+        cpu->env.ICR = value & (R_ICR_IE_161_MASK | R_ICR_CCPN_MASK);
+        break;
     case 0xfe38: cpu->env.FCX = value; break;
     case 0xfe3c: cpu->env.LCX = value; break;
     default:
@@ -524,7 +526,7 @@ static void tc39x_soc_realize(DeviceState *dev, Error **errp)
         qdev_get_gpio_in_named(DEVICE(s->irbus), "irq", 0x16));
 
     for (unsigned i = 0; i < TC397_NUM_CPUS; i++) {
-        qdev_connect_clock_in(DEVICE(s->stm[i]), "fstm", s->fstm);
+        qdev_connect_clock_in(DEVICE(s->stm[i]), "fstm", s->scu->fstm);
         if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(s->stm[i]), errp)) {
             return;
         }
@@ -534,7 +536,7 @@ static void tc39x_soc_realize(DeviceState *dev, Error **errp)
     for (unsigned i = 0; i < TC397_NUM_QSPI; i++) {
         DeviceState *qspi = DEVICE(s->qspi[i]);
 
-        qdev_connect_clock_in(qspi, "fper", s->fper);
+        qdev_connect_clock_in(qspi, "fper", s->scu->fqspi);
         if (!sysbus_realize_and_unref(SYS_BUS_DEVICE(qspi), errp)) {
             return;
         }
@@ -580,11 +582,6 @@ static void tc39x_soc_init(Object *obj)
     TC39XBSoCClass *sc = TC39XB_SOC_GET_CLASS(s);
 
     s->power_on = true;
-    s->fstm = clock_new(obj, "stm-clock");
-    s->fper = clock_new(obj, "qspi-clock");
-    /* Fixed functional clocks; full SCU clock-tree modeling remains pending. */
-    clock_set_hz(s->fstm, 50000000);
-    clock_set_hz(s->fper, 100000000);
     for (unsigned i = 0; i < TC397_NUM_CPUS; i++) {
         g_autofree char *cpu = g_strdup_printf("cpu%u", i);
         g_autofree char *stm = g_strdup_printf("stm%u", i);

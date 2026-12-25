@@ -397,6 +397,12 @@ static const MemoryRegionOps qspi_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+static void qspi_clock_update(void *opaque, ClockEvent event)
+{
+    /* A frame already in flight uses its start frequency. */
+    qspi_kick(opaque);
+}
+
 static void qspi_init(Object *obj)
 {
     TriCoreQSPIState *s = TRICORE_QSPI(obj);
@@ -409,7 +415,8 @@ static void qspi_init(Object *obj)
     }
     qdev_init_gpio_out_named(DEVICE(obj), s->cs, "cs", 16);
     s->bus = ssi_create_bus(DEVICE(obj), "bit-spi");
-    s->fper = qdev_init_clock_in(DEVICE(obj), "fper", NULL, s, 0);
+    s->fper = qdev_init_clock_in(DEVICE(obj), "fper", qspi_clock_update,
+                                  s, ClockUpdate);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, qspi_complete, s);
 }
 

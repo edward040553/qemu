@@ -14,295 +14,119 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/tricore/tricore_scu.h"
 #include "target/tricore/cpu.h"
-#include <stdio.h>
-#include "qemu/error-report.h"
-#include <inttypes.h>
+#include "hw/core/qdev-clock.h"
 #include "qemu/log.h"
-#include <math.h>
 
-static uint32_t tricore_scu_get_fOsc(TriCoreSCUState *s)
+enum {
+    OSCCON = 0x10, SYSPLLSTAT = 0x14, SYSPLLCON0 = 0x18,
+    SYSPLLCON1 = 0x1c, SYSPLLCON2 = 0x20, PERPLLSTAT = 0x24,
+    PERPLLCON0 = 0x28, PERPLLCON1 = 0x2c, CCUCON0 = 0x30,
+    CCUCON1 = 0x34, CCUCON2 = 0x40, CCUCON5 = 0x4c,
+};
+
+#define REG(s, addr) ((s)->regs[(addr) / 4])
+#define PLLPWD BIT(16)
+#define RESLD BIT(18)
+#define CCU_UP BIT(30)
+#define CCU_LCK BIT(31)
+#define FBACK_HZ 100000000
+#define XTAL_HZ 20000000
+
+/* TC39x PLL divisors are encoded minus one. Keep products in 64 bits. */
+static uint64_t pll_hz(uint64_t input, uint32_t con0, unsigned k)
 {
-    uint32_t fOsc = 0x0;
+    unsigned n = extract32(con0, 9, 7) + 1;
+    unsigned p = extract32(con0, 24, 3) + 1;
 
-    /* Get clock input. */
-    if ((s->CCUCON[1] & MASK_CCUCON1_INSEL) == MASK_CCUCON1_INSEL_BACKUP) {
-        fOsc = SCU_FBACKUP; /* Back-up clock. */
+    return (con0 & PLLPWD) ? input * n / (p * (k + 1)) : 0;
+}
 
-    } else if ((s->CCUCON[1] & MASK_CCUCON1_INSEL) == MASK_CCUCON1_INSEL_OSC0) {
-        fOsc = SCU_XTAL1; /* External oscillator. */
+static void update_divider(Clock *clk, uint64_t hz, unsigned div)
+{
+    clock_update_hz(clk, div ? hz / div : 0);
+}
+
+static void tricore_scu_clocks(TriCoreSCUState *s)
+{
+    uint32_t sys = REG(s, SYSPLLCON0), per = REG(s, PERPLLCON0);
+    uint32_t c0 = s->active_ccu[0], c1 = s->active_ccu[1];
+    unsigned sel = extract32(c0, 28, 2), insel = sys >> 30;
+    unsigned lp = extract32(c0, 12, 3);
+    unsigned lpdiv = lp && lp <= 4 ? 30u << (lp - 1) : 0;
+    unsigned qsel = extract32(c1, 28, 2);
+    uint64_t osc = !insel ? FBACK_HZ : insel <= 2 ? XTAL_HZ : 0;
+    uint64_t source = 0, qsrc = 0;
+
+    /* Functional model: lock and divider readiness settle synchronously. */
+    REG(s, SYSPLLSTAT) = (sys & PLLPWD) ? (osc ? 0x24 : 0) : 2;
+    REG(s, PERPLLSTAT) = (per & PLLPWD) ? (osc ? 0x34 : 0) : 2;
+    if (sel == 0) {
+        source = qsrc = FBACK_HZ;
+    } else if (sel == 1) {
+        source = pll_hz(osc, sys, REG(s, SYSPLLCON1) & 7);
+        if (qsel == 1) {
+            qsrc = pll_hz(osc, per, REG(s, PERPLLCON1) & 7);
+            if (!(c1 & BIT(7))) {
+                qsrc /= 2;
+            }
+        } else if (qsel == 2) {
+            qsrc = pll_hz(osc, per, extract32(REG(s, PERPLLCON1), 8, 3));
+            qsrc = per & 1 ? qsrc / 2 : qsrc * 5 / 8;
+        }
     }
-
-    return fOsc;
-}
-
-static uint32_t tricore_scu_get_fPLL(TriCoreSCUState *s)
-{
-    uint32_t fOsc = tricore_scu_get_fOsc(s);
-    uint32_t fPLL = 0x0;
-
-    if ((s->CCUCON[1] & MASK_CCUCON1_INSEL) == MASK_CCUCON1_INSEL_BACKUP) {
-        /* Backup mode. */
-        return fOsc;
-    } else if (((s->PLLSTAT & MASK_PLLSTAT_FINDIS >> 3) == 0x0)
-            && ((s->PLLSTAT & MASK_PLLSTAT_VCOBYST) == 0x0)
-            && (((s->PLLSTAT & MASK_PLLSTAT_VCOLOCK) >> 2) == 0x1)
-            && (((s->OSCCON & MASK_OSCCON_PLLHV) >> 8) == 0x1)
-            && ((s->OSCCON & MASK_OSCCON_PLLLV) == 0x1)) { /* Normal mode. */
-        uint32_t pdiv = ((s->PLLCON[0] & MASK_PLLCON0_PDIV) >> 24) + 1;
-        uint32_t ndiv = ((s->PLLCON[0] & MASK_PLLCON0_NDIV) >> 9) + 1;
-        uint32_t k2div = (s->PLLCON[1] & MASK_PLLCON1_K2DIV) + 1;
-
-        fPLL = (ndiv * fOsc) / (pdiv * k2div);
-    } else if (((s->PLLSTAT & MASK_PLLSTAT_VCOBYST) == 0x1)) {
-        /* Prescaler mode. */
-        uint32_t k1div = ((s->PLLCON[1] & MASK_PLLCON1_K1DIV) >> 16) + 1;
-        fPLL = fOsc / k1div;
-
-    } else if (((s->PLLSTAT & MASK_PLLSTAT_VCOBYST) == 0x0)
-            && (((s->PLLSTAT & MASK_PLLSTAT_FINDIS) >> 3) == 0x1)) {
-        /* Freerunning mode. */
-        /* ToDo */
-        fPLL = 0x0;
-        error_report("TriCore SCU: Freerunning mode is not implemented.");
-    } else {
-        error_report("TriCore SCU: illegal configuration");
-    }
-    return fPLL;
-}
-
-static uint8_t tricore_scu_get_stmdiv(TriCoreSCUState *s)
-{
-    uint8_t stmdiv = (uint8_t) ((s->CCUCON[1] & MASK_CCUCON1_STMDIV) >> 8);
-
-    /* Input check. */
-    switch (stmdiv) {
-    case 7:
-    case 9:
-    case 11:
-    case 13:
-    case 14:
-        error_report("tricore_scu STMDIV has undefined value");
-        break;
-    default:
-        break;
-    }
-    return stmdiv;
-}
-
-static uint8_t tricore_scu_get_sridiv(TriCoreSCUState *s)
-{
-    uint8_t sridiv = (uint8_t) ((s->CCUCON[0] & MASK_CCUCON0_SRIDIV) >> 8);
-
-    /* Input check. */
-    switch (sridiv) {
-    case 7:
-    case 9:
-    case 11:
-    case 13:
-    case 14:
-        error_report("TriCore SCU: SRIDIV has undefined value");
-        break;
-    default:
-        break;
-    }
-    return sridiv;
-}
-
-static uint8_t tricore_scu_get_spbdiv(TriCoreSCUState *s)
-{
-    uint8_t spbdiv = (uint8_t) ((s->CCUCON[0] & MASK_CCUCON0_SPBDIV) >> 16);
-
-    /* Input check. */
-    switch (spbdiv) {
-    case 7:
-    case 9:
-    case 11:
-    case 13:
-    case 14:
-        error_report("TriCore SCU: SPBDIV has undefined value");
-        break;
-    default:
-        break;
-    }
-    return spbdiv;
-}
-
-uint32_t tricore_scu_get_stmclock(TriCoreSCUState *s)
-{
-    uint32_t stmdiv = tricore_scu_get_stmdiv(s);
-    uint32_t fPLL = tricore_scu_get_fPLL(s);
-    return stmdiv ? fPLL / stmdiv : 0;
-}
-
-uint32_t tricore_scu_get_spbclock(TriCoreSCUState *s)
-{
-    uint32_t spbdiv = tricore_scu_get_spbdiv(s);
-    uint32_t fPLL = tricore_scu_get_fPLL(s);
-    return spbdiv ? fPLL / spbdiv : 0;
-}
-
-uint32_t tricore_scu_get_sri_clock(TriCoreSCUState *s)
-{
-    uint32_t sridiv = tricore_scu_get_sridiv(s);
-    uint32_t fPLL = tricore_scu_get_fPLL(s);
-    return sridiv ? fPLL / sridiv : 0;
-}
-
-static void tricore_scu_update_mode(TriCoreSCUState *s)
-{
-    if (((s->PLLCON[0] & MASK_PLLCON0_VCOBYP) == 0x0)
-            && (((s->PLLSTAT & MASK_PLLCON0_CLRFINDIS) >> 5) == 0x1)) {
-        /* Normal mode. */
-        s->mode = TRICORE_SCU_NORMAL;
-
-        /* Unset PLLSTAT VCOBYST. */
-        s->PLLSTAT = (s->PLLSTAT & ~MASK_PLLSTAT_VCOBYST);
-    } else if (((s->PLLCON[0] & MASK_PLLCON0_VCOBYP) == 0x1)) {
-        /* Prescaler mode. */
-        s->mode = TRICORE_SCU_PRESCALER;
-
-        /* Set PLLSTAT VCOBYST. */
-        s->PLLSTAT = s->PLLSTAT | MASK_PLLSTAT_VCOBYST;
-    } else if (((s->PLLCON[0] & MASK_PLLCON0_VCOBYP) == 0x0)
-            && (((s->PLLCON[0] & MASK_PLLCON0_SETFINDIS) >> 4) == 0x1)) {
-        /* Freerunning mode. */
-        s->mode = TRICORE_SCU_FREERUNNING;
-
-        /* Unset PLLSTAT VCOBYST. */
-        s->PLLSTAT = (s->PLLSTAT & ~MASK_PLLSTAT_VCOBYST);
-
-        error_report("TriCore SCU: Freerunning mode is not implemented.");
-    } else {
-        error_report("TriCore SCU: illegal configuration");
-    }
-}
-
-static void tricore_scu_establish_configuration(TriCoreSCUState *s)
-{
-    if ((s->CCUCON[0] & MASK_CCUCON0_UP) || (s->CCUCON[1] & MASK_CCUCON1_UP)
-            || (s->CCUCON[5] & MASK_CCUCON5_UP)) {
-        s->CCUCON[0] = s->CCUCON[0] & ~(MASK_CCUCON0_UP | (1U << 31));
-        s->CCUCON[1] = s->CCUCON[1] & ~(MASK_CCUCON1_UP | (1U << 31));
-        s->CCUCON[5] = s->CCUCON[5] & ~(MASK_CCUCON5_UP | (1U << 31));
-
-        s->regs[0x30 >> 2] = s->CCUCON[0];
-        s->regs[0x34 >> 2] = s->CCUCON[1];
-        s->regs[0x4c >> 2] = s->CCUCON[5];
-    }
+    update_divider(s->fstm, source, c0 & 15);
+    update_divider(s->fsri, source, lp ? lpdiv : extract32(c0, 8, 4));
+    update_divider(s->fspb, source, lp ? lpdiv : extract32(c0, 16, 4));
+    update_divider(s->fqspi, qsel == 1 || qsel == 2 ? qsrc : 0,
+                   extract32(c1, 24, 4));
 }
 
 static void tricore_scu_write(void *opaque, hwaddr offset, uint64_t value,
-        unsigned size)
+                              unsigned size)
 {
-    TriCoreSCUState *s = (TriCoreSCUState *) opaque;
+    TriCoreSCUState *s = opaque;
+    unsigned reg_addr = offset & ~3u;
+    uint32_t *reg = &REG(s, reg_addr);
+    uint32_t word = deposit32(*reg, (offset & 3) * 8, size * 8, value);
 
-    hwaddr reg_addr = offset >> 2;
-    reg_addr = reg_addr << 2;
-
-    s->regs[offset >> 2] = (uint32_t)value;
     switch (reg_addr) {
-    case 0x18:
-        memcpy((((char *) &(s->PLLCON[0]))) + (offset & 0x3), &value, size);
-
-        if (s->PLLCON[0] & MASK_PLLCON0_SETFINDIS) {
-            s->PLLSTAT |= MASK_PLLSTAT_FINDIS;
+    case OSCCON:
+        *reg = word | BIT(0) | BIT(8);
+        return;
+    case SYSPLLSTAT:
+    case PERPLLSTAT:
+        return;
+    case SYSPLLCON0:
+    case PERPLLCON0:
+        *reg = word & ~RESLD;
+        tricore_scu_clocks(s);
+        return;
+    case SYSPLLCON1:
+    case PERPLLCON1:
+        *reg = word & (reg_addr == SYSPLLCON1 ? 7 : 0x707);
+        tricore_scu_clocks(s);
+        return;
+    case SYSPLLCON2:
+        *reg = word & 0xffff;
+        return;
+    case CCUCON0:
+    case CCUCON1:
+    case CCUCON2:
+    case CCUCON5:
+        *reg = word & ~(CCU_UP | CCU_LCK);
+        /* Shadow registers become effective together on a CCU update. */
+        if ((reg_addr == CCUCON0 || reg_addr == CCUCON5) &&
+            (word & CCU_UP)) {
+            s->active_ccu[0] = REG(s, CCUCON0);
+            s->active_ccu[1] = REG(s, CCUCON1);
+            tricore_scu_clocks(s);
         }
-
-        if (s->PLLCON[0] & MASK_PLLCON0_CLRFINDIS) {
-            s->PLLSTAT = (s->PLLSTAT & ~MASK_PLLSTAT_FINDIS);
-        }
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x1C:
-        memcpy(&(s->PLLCON[1]) + (offset & 0x3), &value, size);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x20:
-        memcpy(&(s->PLLCON[2]) + (offset & 0x3), &value, size);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x30: /* CCUCON0 */
-        memcpy(&(s->CCUCON[0]) + (offset & 0x3), &value, size);
-
-        tricore_scu_establish_configuration(s);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x34: /* CCUCON1 */
-        memcpy(&(s->CCUCON[1]) + (offset & 0x3), &value, size);
-
-        tricore_scu_establish_configuration(s);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x40:
-        memcpy((uint8_t *)&s->CCUCON[2] + (offset & 0x3), &value, size);
-        s->CCUCON[2] &= ~(1U << 31);
-        s->regs[0x40 >> 2] = s->CCUCON[2];
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x44:
-        memcpy(&(s->CCUCON[3]) + (offset & 0x3), &value, size);
-        s->CCUCON[3] &= ~(1U << 31);
-        s->regs[0x44 >> 2] = s->CCUCON[3];
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x48:
-        memcpy(&(s->CCUCON[4]) + (offset & 0x3), &value, size);
-        s->CCUCON[4] &= ~(1U << 31);
-        s->regs[0x48 >> 2] = s->CCUCON[4];
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x4c: /* CCUCON5 */
-        memcpy(&(s->CCUCON[5]) + (offset & 0x3), &value, size);
-
-        tricore_scu_establish_configuration(s);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-
+        return;
     case 0x60: /* SWRSTCON */
-        if(value & 2) {
-            //CPUTriCoreState *env = &((TriCoreCPU *) (s->cpu))->env;
-            //env->reset_pending = 1;
-
+        if (word & 2) {
             qemu_log("tricore_scu_write: Software reset requested\n");
             qemu_irq_raise(s->reset_line);
         }
-        break;
-    case 0x80:
-        memcpy(&(s->CCUCON[6]) + (offset & 0x3), &value, size);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x84:
-        memcpy(&(s->CCUCON[7]) + (offset & 0x3), &value, size);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0x88:
-        memcpy(&(s->CCUCON[8]) + (offset & 0x3), &value, size);
-
-        /* Workaround: Normally it should take a while to raise VCOLOCK. */
-        s->PLLSTAT |= MASK_PLLSTAT_VCOLOCK;
-        break;
-    case 0xf0:
-        /* SCU_WDTS_CON0 */
-        memcpy(&(s->WDTSCON1) + (offset & 0x3), &value, size);
-        break;
-    case 0x100:
-        memcpy(&(s->WDTCPU0CON0) + (offset & 0x3), &value, size);
         break;
     case 0xC8: /* PMCSR0 */
     case 0xCC: /* PMCSR1 */
@@ -321,144 +145,51 @@ static void tricore_scu_write(void *opaque, hwaddr offset, uint64_t value,
         break;
     }
     default:
-        s->regs[offset >> 2] = (uint32_t)value & ~(1U << 31);
+        word &= ~BIT(31);
         break;
     }
-
-    tricore_scu_update_mode(s);
+    *reg = word;
 }
 
 static uint64_t tricore_scu_read(void *opaque, hwaddr offset, unsigned size)
 {
-    TriCoreSCUState *s = (TriCoreSCUState *) opaque;
+    TriCoreSCUState *s = opaque;
+    uint32_t r;
 
-    /* offset
-     * 0x35 is CCUCON1: STMDIV
-     * 0x10 is OSCCON: PLLLV and some more fields
-     * 0x11 is OSCCON: PLLHV and some more fields
-     * 0x14 is PLLSTAT: K1RDY, K2RDY,VCOLOCK, VCOBYST, FINDIS and some more
-     * fields
-     */
-
-    /* Since we can only write a byte, we have to calculate
-     and shift some values. */
-    hwaddr reg_addr = offset >> 2;
-    reg_addr = reg_addr << 2;
-
-    uint64_t r;
-
-    switch (reg_addr) {
-    case 0x0:
-        r = 0x0;
-        break;
-    case 0x10:
-        r = s->OSCCON;
-        break;
-    case 0x14:
-        r = 0x00000077;
-        break;
-    case 0x18:
-        r = s->PLLCON[0];
-        break;
-    case 0x1C:
-        r = s->PLLCON[1];
-        break;
-    case 0x20:
-        r = s->PLLCON[2];
-        break;
-    case 0x24:
-        r = 0x00000077;
-        break;
-    case 0x30:
-        r = s->CCUCON[0];
-        break;
-    case 0x34:
-        r = s->CCUCON[1];
-        break;
-    case 0x40:
-        r = s->CCUCON[2];
-        break;
-    case 0xf0:
-        /* SCU_WDTS_CON0 */
-        r = s->WDTSCON1;
-        break;
-    case 0x100:
-        r = s->WDTCPU0CON0;
+    switch (offset & ~3u) {
+    case 0:
+        r = 0;
         break;
     case 0x140:
-        r = 0x47477172 | (1 << 31);
-        break;
-    /* TC4x CCU registers (base 0xF0064000) */
-    case 0x20c:
-        /* RAMPSTAT: ACTIVE[23]=1, FSTAT[17:16]=1, FLLLOCK[24]=1 */
-        r = (1 << 23) | (1 << 16) | (1 << 24);
-        break;
-    case 0x30c:
-        /* SYSPLLSTAT: derive PWRSTAT from SYSPLLCON0.PLLPWR */
-        r = s->regs[0x300 >> 2] & 0x1;        /* PWRSTAT = PLLPWR */
-        r |= (s->regs[0x300 >> 2] & 0x1) << 1; /* PLLLOCK follows PWRSTAT */
-        break;
-    case 0x38c:
-        /* PERPLLSTAT: derive PWRSTAT from PERPLLCON0.PLLPWR */
-        r = s->regs[0x380 >> 2] & 0x1;
-        r |= (s->regs[0x380 >> 2] & 0x1) << 1;
-        break;
-    case 0x404:
-        /* CCUSTAT: LCK=0 */
-        r = 0;
+        r = 0x47477172 | BIT(31);
         break;
     default:
         r = s->regs[offset >> 2];
         break;
     }
 
-    if (reg_addr != offset) {
-        /* Mask the return value. */
-        int shift_val = (offset - reg_addr) * 8;
-        uint32_t mask = (size >= 4) ? 0xFFFFFFFFu : ((1u << (8 * size)) - 1);
-        mask = mask << shift_val;
-
-        /* Shift the return value according to the reading address. */
-        r = r & mask;
-        r = r >> shift_val;
-    }
-
-    return r;
+    return extract32(r, (offset & 3) * 8, size * 8);
 }
 
 static void tricore_scu_reset(Object *obj, ResetType type)
 {
     TriCoreSCUState *s = (TriCoreSCUState *) obj;
 
-    s->CCUCON[0] = RESET_TRICORE_CCUCON0;
-    s->CCUCON[1] = RESET_TRICORE_CCUCON1;
-    s->CCUCON[2] = RESET_TRICORE_CCUCON2;
-    s->CCUCON[3] = RESET_TRICORE_CCUCON3;
-    s->CCUCON[4] = RESET_TRICORE_CCUCON4;
-    s->CCUCON[5] = RESET_TRICORE_CCUCON5;
-    s->CCUCON[6] = RESET_TRICORE_CCUCON6;
-    s->CCUCON[7] = RESET_TRICORE_CCUCON7;
-    s->CCUCON[8] = RESET_TRICORE_CCUCON8;
-    s->EXTCON = RESET_TRICORE_EXTCON;
-    s->FDR = RESET_TRICORE_FDR;
-    s->OSCCON = RESET_TRICORE_OSCCON;
-    /* Set PLLLV and PLLHV to indicate that the hardware is ready. */
-    s->OSCCON = (s->OSCCON | MASK_OSCCON_PLLHV | MASK_OSCCON_PLLLV);
-    s->PLLCON[0] = RESET_TRICORE_PLLCON0;
-    s->PLLCON[1] = RESET_TRICORE_PLLCON1;
-    s->PLLCON[2] = RESET_TRICORE_PLLCON2;
-    s->PLLERAYCON[0] = RESET_TRICORE_PLLERAYCON0;
-    s->PLLERAYCON[1] = RESET_TRICORE_PLLERAYCON1;
-    s->PLLERAYSTAT = RESET_TRICORE_PLLERAYSTAT;
-    s->PLLSTAT = RESET_TRICORE_PLLSTAT;
-    /* Enable VCO lock should be given. */
-    s->PLLSTAT = (s->PLLSTAT & ~MASK_PLLSTAT_VCOLOCK) | MASK_PLLSTAT_VCOLOCK;
-    /* Disable FINDIS. */
-    s->PLLSTAT = (s->PLLSTAT & ~MASK_PLLSTAT_FINDIS) | 0x0;
+    memset(s->regs, 0, sizeof(s->regs));
+    REG(s, OSCCON) = 0x113;
+    REG(s, SYSPLLCON0) = 0x1c600;
+    REG(s, SYSPLLCON1) = 7;
+    REG(s, PERPLLCON0) = 0x12e00;
+    REG(s, PERPLLCON1) = 0x207;
+    /* Start with backup / 2 for STM and backup / 1 for board QSPI. */
+    s->active_ccu[0] = REG(s, CCUCON0) = 0x01120142;
+    s->active_ccu[1] = REG(s, CCUCON1) = 0x11002211;
+    REG(s, CCUCON2) = 2;
+    REG(s, CCUCON5) = 0x41;
+    tricore_scu_clocks(s);
 
-    s->WDTCPU0CON0 = RESET_TRICORE_WDTCPU0CON0;
-    s->WDTSCON0 = RESET_TRICORE_WDTSCON0;
-    s->WDTSCON1 = RESET_TRICORE_WDTSCON1;
+    REG(s, 0x100) = RESET_TRICORE_WDTCPU0CON0;
+    REG(s, 0xf0) = RESET_TRICORE_WDTSCON1;
 }
 
 static const MemoryRegionOps tricore_scu_ops = {
@@ -473,6 +204,10 @@ static void tricore_scu_init(Object *obj)
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
     TriCoreSCUState *s = TRICORE_SCU(obj);
 
+    s->fstm = qdev_init_clock_out(DEVICE(obj), "fstm");
+    s->fsri = qdev_init_clock_out(DEVICE(obj), "fsri");
+    s->fspb = qdev_init_clock_out(DEVICE(obj), "fspb");
+    s->fqspi = qdev_init_clock_out(DEVICE(obj), "fqspi");
     tricore_scu_reset(OBJECT(s), RESET_TYPE_COLD);
 
     /* map memory */

@@ -113,8 +113,6 @@ typedef struct TC39XBSoCState {
     DeviceState *i2c[TC397_NUM_I2C];
     DeviceState *port[TC397_NUM_PORTS];
     DeviceState *geth;
-    Clock *fstm;
-    Clock *fper;
     bool power_on;
     bool reset_held;
     bool has_kernel;

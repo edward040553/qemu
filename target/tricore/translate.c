@@ -887,7 +887,10 @@ static void gen_mtcr(DisasContext *ctx, TCGv_i32 r1, int32_t offset)
                 tcg_gen_or_i32(cpu_ICR, cpu_ICR, writable);
                 ctx->base.is_jmp = DISAS_IRQ_CHECK;
             } else {
-                tcg_gen_mov_i32(cpu_ICR, r1);
+                /* Legacy routers also own PIPN. Restoring a saved ICR
+                 * must not mask an interrupt raised since the save. */
+                tcg_gen_andi_i32(cpu_ICR, r1, ~MASK_ICR_PIPN);
+                ctx->base.is_jmp = DISAS_IRQ_CHECK;
             }
         } else if (offset == 0xfe00) {
             tcg_gen_mov_i32(cpu_PCXI, r1);

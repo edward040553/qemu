@@ -9,6 +9,7 @@
  */
 #include "qemu/osdep.h"
 #include "hw/core/clock.h"
+#include "qemu/host-utils.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -81,7 +82,17 @@ static hwaddr stm_tc4x_remap(hwaddr reg_addr)
 static void tricore_stm_tim_update(TriCoreSTMState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    s->tim_counter += clock_ns_to_ticks(s->fstm, now - s->tim_base_ns);
+    uint64_t period = clock_get(s->fstm);
+
+    if (period) {
+        uint64_t elapsed = now - s->tim_base_ns;
+        uint64_t lo = elapsed << 32, hi = elapsed >> 32;
+
+        lo += s->fraction;
+        hi += lo < s->fraction;
+        s->fraction = divu128(&lo, &hi, period);
+        s->tim_counter += lo;
+    }
     s->tim_base_ns = now;
 }
 
@@ -91,8 +102,10 @@ static void tricore_stm_timer_update(TriCoreSTMState *s)
     uint32_t msize = (s->regs[CMCON] & MASK_CMCON_MSIZE0);
     uint32_t nbits = msize + 1;
     uint64_t tim_target = s->tim_counter;
+    uint64_t lo, hi, ns;
 
-    if ((s->regs[ICR] & MASK_ICR_CMP0EN) == 0 && (s->regs[ICR] & MASK_ICR_CMP0IR)) {
+    if (!clock_get(s->fstm) || !(s->regs[ICR] & MASK_ICR_CMP0EN)) {
+        timer_del(s->timer);
         return;
     }
 
@@ -107,9 +120,16 @@ static void tricore_stm_timer_update(TriCoreSTMState *s)
         tim_target += (1ull << (mstart + nbits));
     }
 
-    timer_mod(s->timer,
-              s->tim_base_ns +
-                  clock_ticks_to_ns(s->fstm, tim_target - s->tim_counter));
+    /* Round up to avoid firing before a fractional period completes. */
+    mulu64(&lo, &hi, tim_target - s->tim_counter, clock_get(s->fstm));
+    hi -= lo < s->fraction;
+    lo -= s->fraction;
+    ns = (hi << 32) | (lo >> 32);
+    if (hi >= BIT_ULL(31) || ns >= INT64_MAX - s->tim_base_ns) {
+        timer_del(s->timer);
+        return;
+    }
+    timer_mod(s->timer, s->tim_base_ns + ns + ((uint32_t)lo != 0));
 }
 
 static void tricore_stm_clock_update(void *opaque, enum ClockEvent event)
@@ -119,6 +139,7 @@ static void tricore_stm_clock_update(void *opaque, enum ClockEvent event)
     if (event == ClockPreUpdate) {
         tricore_stm_tim_update(s);
     } else {
+        s->fraction = 0;
         tricore_stm_timer_update(s);
     }
 }
@@ -277,6 +298,7 @@ static void tricore_stm_reset(DeviceState *dev)
 
     timer_del(s->timer);
     s->tim_counter = 0;
+    s->fraction = 0;
     s->tim_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     s->regs[CLC] = RESET_TRICORE_STM_CLC;

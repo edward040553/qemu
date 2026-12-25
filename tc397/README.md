@@ -127,7 +127,8 @@ Several devices implement subsets of their hardware protocols; passing these
 tests does not imply complete peripheral, ISA or RTOS compatibility.
 
 `0xBF000028` is an emulator-only firmware test exit register, not a TC397 register.
-The QSPI input clock is currently fixed at 100 MHz. Some serial devices block
+The SCU drives STM and QSPI clocks from the backup oscillator or PLLs.
+PLL lock settles immediately. Some serial devices block
 migration until their complete protocol state can be saved safely.
 All implemented on-chip devices and the six CPU/memory/interrupt connections
 belong to the reusable `tc397b-soc`. The TFT board connects external devices,

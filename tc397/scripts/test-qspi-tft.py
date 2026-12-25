@@ -82,6 +82,26 @@ try:
             for msb in (False, True):
                 pattern = 0x96a5f0c3 & ((1 << width) - 1)
                 assert transfer(base, pattern, width, msb=msb) == pattern
+    # Queue an 8-bit frame while gated, then run it at PERPLL2 / 2.
+    base = setup(1, loopback=True)
+    b.write(0xf0036018, 0x40013a00)
+    b.write(0xf003601c, 1)
+    b.write(0xf0036028, 0x13e00)
+    b.write(0xf003602c, 0x101)
+    b.write(0xf0036034, 0)
+    b.write(0xf0036030, 0x57230113)
+    b.write(base + 0x60, (7 << 23) | (1 << 21) | 1)
+    b.write(base + 0x64, 0xab)
+    b.query("clock_step 10000")
+    assert not b.read(base + 0x40) & (7 << 19)
+    b.write(0xf0036034, 0x22000000)
+    b.write(0xf0036030, 0x57230113)
+    b.query("clock_step 109")
+    assert not b.read(base + 0x40) & (7 << 19)
+    b.query("clock_step 1")
+    assert b.read(base + 0x90) == 0xab
+    b.command("system_reset")
+    b.wait_event("RESET")
     # Disabled FIFO capacity includes both BACON and DATA entries.
     base = 0xf0001d00
     b.write(base + 0x10, 0)

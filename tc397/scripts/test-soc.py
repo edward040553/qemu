@@ -24,6 +24,57 @@ def chip_topology(board, path):
     assert {cpu['qom-path'] for cpu in cpus} == {path + '/cpu' + str(i) for i in range(6)}
 
 
+def clock_tree(board):
+    scu = 0xf0036000
+    stm = 0xf0001010
+
+    def step(ns, ticks):
+        before = [board.read(stm + i * 0x100) for i in range(6)]
+        board.query(f'clock_step {ns}')
+        for i, start in enumerate(before):
+            assert (board.read(stm + i * 0x100) - start) & 0xffffffff == ticks
+
+    # Power down both PLLs, then select a 20 MHz crystal and 300 MHz SYSPLL.
+    for offset in (0x18, 0x28):
+        board.write(scu + offset, 0)
+        assert board.read(scu + offset - 4) & 6 == 2
+    board.write(scu + 0x18, 0x40013a00)
+    board.write(scu + 0x1c, 1)
+    board.write(scu + 0x28, 0x13e00)
+    board.write(scu + 0x2c, 0x101)
+    assert board.read(scu + 0x14) & 0x26 == 0x24
+    assert board.read(scu + 0x24) & 0x36 == 0x34
+    board.write(scu + 0x30, 0x17230113)
+    step(100000, 5000)  # No UP yet.
+    board.query(f'writeb {scu + 0x33:#x} 0x57')
+    assert board.read(scu + 0x30) == 0x17230113
+    step(100000, 10000)
+    for _ in range(10):
+        board.query('clock_step 1')
+        board.read(stm)
+    assert board.read(stm) == 65001
+
+    # A pending compare must follow K2 changes and survive clock gating.
+    board.write(stm + 0x28, 31)
+    board.write(stm + 0x20, board.read(stm) + 200)
+    board.write(stm + 0x2c, 1)
+    step(1000, 100)
+    board.write(scu + 0x30, 0x57230110)
+    step(100000, 0)
+    board.write(scu + 0x1c, 3)
+    board.write(scu + 0x30, 0x57230113)
+    step(1999, 99)
+    assert not board.read(stm + 0x2c) & 2
+    step(1, 1)
+    assert board.read(stm + 0x2c) & 2
+    board.write(stm + 0x2c, 0)
+    board.write(scu + 0x30, 0x57230116)
+    step(100000, 2500)
+    board.write(scu + 0x30, 0x41230114)
+    step(100000, 2500)
+    print('PASS: TC397 PLL, CCU shadow, six STMs, clock gating and compare')
+
+
 def standalone():
     board = Board(binary, machine='tc397-testboard', power_watchdog=True,
                   extra_args=['-nic', 'none'])
@@ -42,6 +93,8 @@ def standalone():
         board.query('clock_step 1000000')
         after = [board.read(0xf0001010 + i * 0x100) for i in range(6)]
         assert all((b - a) & 0xffffffff == 50000 for a, b in zip(before, after))
+
+        clock_tree(board)
 
         # CPU1 is service provider 2, with priority passed as the IRQ level.
         bank = 0xf8830000
@@ -62,6 +115,8 @@ def standalone():
         board.wait_event('RESET')
         assert board.read(source) == board.read(lower) == 0
         assert all(board.read(0xf0001010 + i * 0x100) == 0 for i in range(6))
+        board.query('clock_step 1000000')
+        assert board.read(0xf0001010) == 50000
         print('PASS: standalone TC397 SoC, six CPUs/local memories/timers, priority input and IRQ acknowledgement/reset')
     finally:
         board.close()

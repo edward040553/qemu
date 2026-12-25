@@ -85,6 +85,7 @@ typedef struct {
     Clock *fstm;
     qemu_irq irq;
     uint64_t tim_counter;
+    uint64_t fraction; /* elapsed sub-tick time in QEMU clock units */
     int64_t tim_base_ns;
     bool tc4x_mode;
 } TriCoreSTMState;

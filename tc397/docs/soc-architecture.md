@@ -103,8 +103,13 @@ Guest MMIO addresses, physical CORE_ID values and board names are unchanged.
 
 No CPU creation, local memory-view setup or chip interrupt mapping needs to be
 copied. The currently combined GETH/PHY model remains combined; splitting a
-separate PHY device is outside this ownership refactor. The clocks remain the
-previous fixed 50 MHz STM / 100 MHz QSPI functional clocks.
+separate PHY device is outside this ownership refactor. The SCU supplies six STMs and six QSPI modules with QEMU clocks.
+At reset, the 100 MHz backup source gives STM 50 MHz and QSPI 100 MHz.
+CCU updates commit shadow dividers and source selection. SYSPLL and PERPLL
+use a 20 MHz crystal or nominal 20 MHz external input, with synchronous lock.
+SRI and SPB rates are modeled without throttling vCPU instruction execution.
+STM compares are rescheduled on frequency changes. QSPI samples the clock
+at frame start. Analog settling and cycle-accurate CPU timing are out of scope.
 
 `test-soc.py` instantiates both machines and checks their object ownership,
 standalone memory/timer behavior, and priority/acknowledge arbitration/reset.

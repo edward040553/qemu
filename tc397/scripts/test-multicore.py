@@ -22,6 +22,13 @@ def routing():
             winner = b.read(0xf0037200 + tos * 16)
             assert winner & 255 == 20
             assert (winner >> 16) & 0x7ff == (source - 0xf0038000) // 4
+            # PIPN is a live router input even when software restores ICR.
+            icr = bank + 0xfe2c
+            saved = b.read(icr) & 0x80ff
+            b.write(icr, 0x8005)
+            assert b.read(icr) == (20 << 16) | 0x8005
+            b.write(icr, saved | (42 << 16))
+            assert b.read(icr) == (20 << 16) | saved
             # Byte configuration update must retain the hardware SRR bit.
             b.write(source, 30, 'b')
             assert b.read(source) & 1 << 24
@@ -30,6 +37,7 @@ def routing():
             assert b.read(0xf0037200 + tos * 16) & 255 == 10
             b.write(lower, config | 10 | 1 << 25)
             assert b.read(0xf0037200 + tos * 16) == 0
+            assert b.read(icr) == saved
         print('PASS: six interrupt providers, priority arbitration, SRC subword/status semantics, read-only CORE_ID')
     finally:
         b.close()

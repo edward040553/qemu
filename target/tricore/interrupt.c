@@ -14,7 +14,7 @@ bool tricore_legacy_interrupt(CPUState *cs, int interrupt_request)
 {
     TriCoreCPU *cpu = TRICORE_CPU(cs);
     CPUTriCoreState *env = &cpu->env;
-    uint32_t priority = FIELD_EX32(env->ICR, ICR, PIPN);
+    uint32_t priority = FIELD_EX32(tricore_cpu_icr_read(env), ICR, PIPN);
     uint32_t old_fcx, ea, next_fcx, psw, old_ie, old_priority;
     uint64_t old_pc;
 

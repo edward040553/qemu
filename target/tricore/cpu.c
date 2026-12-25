@@ -421,9 +421,6 @@ uint32_t tricore_cpu_icr_read(CPUTriCoreState *env)
 {
     TriCoreCPU *cpu = env_archcpu(env);
 
-    if (!cpu->ir) {
-        return env->ICR;
-    }
     return (env->ICR & ~R_ICR_PIPN_MASK) | qatomic_read(&cpu->irq_priority);
 }
 
@@ -451,10 +448,6 @@ static void tricore_cpu_set_irq(void *opaque, int irq, int level)
     CPUState *cs = CPU(cpu);
     uint32_t priority = level && cpu->ir ? FIELD_EX32(cpu->ir->lwsr[cs->cpu_index],
                                           LWSR, PN) : level;
-
-    if (!cpu->ir) {
-        cpu->env.ICR = FIELD_DP32(cpu->env.ICR, ICR, PIPN, level);
-    }
 
     /* ICR is a TCG global. An I/O-thread read/modify/write races with
      * MTCR, DISABLE, RESTORE and exception return. Publish only the
